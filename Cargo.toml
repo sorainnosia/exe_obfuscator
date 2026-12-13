@@ -1,0 +1,75 @@
+[package]
+name = "exe_obfuscator"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "exe_obfuscator"
+path = "src/main.rs"
+
+[[bin]]
+name = "debug_string_encryption"
+path = "src/debug_string_encryption.rs"
+
+[[bin]]
+name = "detect_compiler"
+path = "detect_compiler.rs"
+
+[dependencies]
+# PE file parsing
+pelite = "0.10"
+
+# Disassembler for x86-64 code analysis and reference patching
+iced-x86 = { version = "1.21", features = ["decoder", "encoder", "block_encoder", "instr_info"] }
+
+# CLI argument parsing
+clap = { version = "4.5", features = ["derive"] }
+
+# Error handling
+anyhow = "1.0"
+thiserror = "2.0"
+
+# Random generation
+rand = "0.8"
+
+# Utilities
+memmap2 = "0.9"
+chrono = "0.4"
+
+# PZ1 backend: full brotli + lzma2 for ENCODE (behind the `encode` feature), decode-only crates for DECODE.
+brotli = { version = "7", optional = true }
+brotli-decompressor = "4"
+lzma-rust2 = { version = "0.16", default-features = false, features = ["std", "encoder", "optimization"] }
+
+# WebAssembly support (ported from wasm_obfuscator): module parsing/rebuilding
+wasmparser = "0.219"
+wasm-encoder = { version = "0.219", features = ["wasmparser"] }
+
+# JS/TS obfuscation (javascript-obfuscator logic ported to Rust): SWC parser +
+# AST transforms. Parses TS directly; codegen emits JS.
+swc_common = "=5.0.1"
+swc_ecma_ast = "=5.1.0"
+swc_ecma_parser = "=7.0.1"
+swc_ecma_visit = "=5.0.0"
+swc_ecma_codegen = "=5.1.0"
+swc_ecma_transforms_base = "=7.1.1"
+swc_ecma_transforms_typescript = "=7.0.0"
+swc_ecma_minifier = "=7.5.0"
+
+# Obfuscation strategy rules format (standard JSON; serde pinned to the same
+# 1.0.219 window as the rest of the tree - see the swc note above)
+serde = { version = "=1.0.219", features = ["derive"] }
+serde_json = "=1.0.115"
+
+[features]
+default = ["encode"]
+encode = ["dep:brotli"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+
+[dev-dependencies]
+wat = "1"
+wasmprinter = "0.219"

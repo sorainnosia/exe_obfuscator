@@ -1,0 +1,103 @@
+{
+  "$doc": [
+    "Bundled default obfuscation strategy rules (exe_obfuscator standard).",
+    "A rule matches when programType AND libraryKind (if present) AND the",
+    "library name glob all match. Reader/writer contract: each pipeline",
+    "declares (program, libraryKind, library):",
+    "  dotnet : assembly = assembly simple name (no .dll)",
+    "  js/ts  : module   = input file stem",
+    "  native : image    = exe/dll file stem (exports/imports/resources are",
+    "                      name-bound surfaces; imports are loader-bound and",
+    "                      never touched; `exports` declares keeps as a guard)",
+    "  wasm   : module   = input file stem",
+    "Resolution fields:",
+    "  strings : literals kept plaintext (never encrypted / never moved into",
+    "            a string array). Members with these names are also kept.",
+    "  classes : full-name globs (* prefix/suffix/contains). Listed classes and",
+    "            their members keep their names unless strategy.rename",
+    "            says 'rename'. Last matching rule wins per class.",
+    "  members : member-name globs kept from renaming (accumulate).",
+    "  exports : (native) exported names kept - a guard for transforms that",
+    "            could touch the export table.",
+    "strategy.features - STANDARD FEATURE NAMES, value on|off (keep==off):",
+    "  dotnet : rename, strings, controlFlow, constants, functions, resources,",
+    "           antiDebug, antiTamper",
+    "  js/ts  : rename, strings, controlFlow, deadCode, numbers, debugProtection",
+    "  native : strings, functions, resources, antiDebug, antiTamper, debugInfo",
+    "  wasm   : strings, functions, resources, antiDebug, antiTamper",
+    "Later rules override earlier ones per (programType, library, class);",
+    "strings/members accumulate; strategy.features resolve last-wins per name."
+  ],
+  "version": 1,
+  "rules": [
+    {
+      "comment": "MVC controllers: conventional routing and view discovery key off the controller class name.",
+      "programType": "dotnet",
+      "libraryKind": "assembly",
+      "library": "*",
+      "classes": ["*Controller"],
+      "strategy": { "rename": "keep" }
+    },
+    {
+      "comment": "INotifyPropertyChanged / data-binding facades: property names flow to UI by convention.",
+      "programType": "dotnet",
+      "libraryKind": "assembly",
+      "library": "*",
+      "classes": ["*ViewModel", "*Page", "*Window", "*Form"],
+      "strategy": { "rename": "keep" }
+    },
+    {
+      "comment": "Unity engine message methods are invoked BY NAME through reflection. Kept for game assemblies (the Unity game detector also scans the *_Data tree for serialized names).",
+      "programType": "dotnet",
+      "libraryKind": "assembly",
+      "library": "Assembly-CSharp*",
+      "members": ["Awake", "Start", "Update", "FixedUpdate", "LateUpdate",
+                  "OnEnable", "OnDisable", "OnDestroy", "OnGUI", "OnValidate",
+                  "Reset", "OnCollisionEnter", "OnCollisionExit", "OnCollisionStay",
+                  "OnTriggerEnter", "OnTriggerExit", "OnTriggerStay",
+                  "OnControllerColliderHit", "OnMouseEnter", "OnMouseExit",
+                  "OnMouseDown", "OnMouseUp", "OnMouseDrag", "OnMouseOver",
+                  "OnBecameVisible", "OnBecameInvisible",
+                  "OnApplicationPause", "OnApplicationFocus", "OnApplicationQuit",
+                  "OnDrawGizmos", "OnDrawGizmosSelected", "OnPreCull", "OnPreRender",
+                  "OnPostRender", "OnRenderObject", "OnWillRenderObject",
+                  "OnRenderImage", "OnAudioFilterRead", "OnAnimatorIK", "OnAnimatorMove",
+                  "OnCanvasGroupChanged", "OnCanvasHierarchyChanged",
+                  "OnRectTransformDimensionsChange", "OnRectTransformRemoved",
+                  "OnTransformChildrenChanged", "OnTransformParentChanged",
+                  "OnSceneLoaded", "OnSceneUnloaded",
+                  "OnConnectedToServer", "OnDisconnectedFromServer",
+                  "OnPlayerConnected", "OnPlayerDisconnected",
+                  "OnServerInitialized", "OnFailedToConnect"]
+    },
+    {
+      "comment": "Engine modules themselves (when obfuscated in-folder).",
+      "programType": "dotnet",
+      "libraryKind": "assembly",
+      "library": "UnityEngine*",
+      "members": ["Awake", "Start", "Update", "FixedUpdate", "LateUpdate",
+                  "OnEnable", "OnDisable", "OnDestroy", "OnGUI"]
+    },
+    {
+      "comment": "JavaScript directive prologues must survive untouched.",
+      "programType": "js",
+      "libraryKind": "module",
+      "library": "*",
+      "strings": ["use strict"]
+    },
+    {
+      "comment": "TypeScript helpers referenced by external tooling through string names.",
+      "programType": "ts",
+      "libraryKind": "module",
+      "library": "*",
+      "strings": ["__proto__"]
+    },
+    {
+      "comment": "Native plugin DLLs often expose string-based configuration or diagnostics; declared here as a template (off = skip string encryption for that image).",
+      "programType": "native",
+      "libraryKind": "image",
+      "library": "Example.Plugin.*",
+      "strategy": { "features": { "strings": "off" } }
+    }
+  ]
+}

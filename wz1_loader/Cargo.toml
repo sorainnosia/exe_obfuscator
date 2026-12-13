@@ -1,0 +1,23 @@
+[package]
+name = "wz1_loader"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Decode-only: the loader NEVER links the brotli encoder (no `encode` feature), so it stays small.
+brotli-decompressor = "4"
+brotli = { version = "7", optional = true }
+
+[features]
+encode = ["dep:brotli"]   # not enabled here — decode only
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

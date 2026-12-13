@@ -1,0 +1,29 @@
+[package]
+name = "pz1_loader"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "pz1_loader"
+path = "src/main.rs"
+
+[[bin]]
+name = "pz1_bundle"
+path = "src/bin/pz1_bundle.rs"
+
+[dependencies]
+# Decode-only: the loader NEVER links the brotli/lzma encoders (no `encode` feature), so it stays small.
+brotli-decompressor = "4"
+brotli = { version = "7", optional = true }
+lzma-rust2 = { version = "0.16", default-features = false, features = ["std"] }
+
+[features]
+encode = ["dep:brotli"]   # not enabled here — decode only
+gui = []                  # WINDOWS subsystem build (no console window) for GUI payloads
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

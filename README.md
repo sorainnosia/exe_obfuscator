@@ -1,5 +1,5 @@
 # 🔒 exe_obfuscator
-<img width="500" alt="image" src="https://github.com/user-attachments/assets/15077750-7391-4e8f-a9b8-89acc6f498e5" />
+<img width="500" alt="image" src="https://github.com/user-attachments/assets/406abfd0-004a-4eac-8573-595804236af6" />
 
 **Windows PE Obfuscator & Compressor** — protect your executable's logic, strings, and
 resources from reverse engineering, tampering, and debugging, then optionally pack it

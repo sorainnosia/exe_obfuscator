@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 // design-space (96 dpi) client size
 const D_W: i32 = 780;
-const D_H: i32 = 678;
+const D_H: i32 = 540;
 
 const WM_APP_DELAYED: u32 = 0x8000 + 60; // create child controls after WM_CREATE
 const ID_CB_PROTECT: i32 = 100;
@@ -34,6 +34,21 @@ const ID_CB_DCHK: i32 = 128;     // --decoy-checks (.NET + native fake license v
 const ID_CB_PROXY: i32 = 130;    // --dotnet-ref-proxy (.NET call indirection; part of --max-protection)
 const ID_CB_WEAVE: i32 = 129;    // --weave (.NET IL execution weaving: integer statement-runs become interpreter-executed fragments; opt-in, composes with max - the engine gates VM/lazy combos itself)
 const ID_CB_AVS: i32 = 131;      // --av-safe (experimental low-AV-heuristic profile; mutually exclusive with --max-protection)
+// "More options" dropdown (popup panel) resident flags: the niche / less
+// common switches + the whole BitMono set. They keep the same checked/
+// enabled logic as the grid - only their parent window differs.
+const ID_CB_DN_CALLI: i32 = 140;     // --dotnet-calli
+const ID_CB_DN_OBJRET: i32 = 141;    // --dotnet-object-return
+const ID_CB_DN_LOCALS: i32 = 142;    // --dotnet-locals-encode
+const ID_CB_DN_ABP: i32 = 143;       // --dotnet-anti-breakpoints
+const ID_CB_DN_ANTIDNSPY: i32 = 144; // --dotnet-antidnspy
+const ID_CB_DN_ANTITOOL: i32 = 145;  // --dotnet-anti-tooling
+const ID_CB_DN_JUNKSCALE: i32 = 146; // --dotnet-junk-scale 100 (fixed value)
+const ID_CB_DN_POISON: i32 = 147;    // --dotnet-poison
+const ID_CB_OVERLAY_JUNK: i32 = 148; // --overlay-junk-kb 64 (fixed value)
+const ID_CB_NT_CALLI: i32 = 149;     // --native-calli
+const ID_CB_NT_JUNK: i32 = 150;      // --native-junk
+const ID_BTN_MORE: i32 = 202;        // opens the dropdown popup
 const WM_CTLCOLORBTN: u32 = 0x0135;
 const ID_EDIT_EXTRA: i32 = 300;  // free-form extra CLI arguments (value flags: --expire-date, --hwid-lock, ...)
 const ID_BTN_START: i32 = 200;
@@ -80,6 +95,8 @@ pub struct App {
     pub running: bool,
     dpi: u32,
     hbrush_bg: isize, // window-background brush for WM_CTLCOLORBTN
+    pub popup: HWND,      // "More options" dropdown host (created lazily)
+    pub popup_open: bool,
 }
 
 impl App {
@@ -90,6 +107,393 @@ impl App {
 }
 
 
+
+/// flags hosted by the "More options" dropdown popup instead of the grid
+fn is_popup_flag(id: i32) -> bool {
+    matches!(id,
+        ID_CB_ADECOMP | ID_CB_DNF | ID_CB_DNLZ | ID_CB_MORD | ID_CB_LOSTR
+        | ID_CB_PROXY | ID_CB_ADUMP | ID_CB_AVM | ID_CB_DCHK | ID_CB_NOLAZY | ID_CB_NOAT
+        | ID_CB_DN_CALLI | ID_CB_DN_OBJRET | ID_CB_DN_LOCALS | ID_CB_DN_ABP
+        | ID_CB_DN_ANTIDNSPY | ID_CB_DN_ANTITOOL | ID_CB_DN_JUNKSCALE | ID_CB_DN_POISON
+        | ID_CB_OVERLAY_JUNK | ID_CB_NT_CALLI | ID_CB_NT_JUNK)
+}
+
+/// every dropdown flag, in display order (2 columns of 11)
+fn popup_flags() -> [i32; 22] {
+    [
+        ID_CB_DNF, ID_CB_DNLZ, ID_CB_MORD, ID_CB_PROXY, ID_CB_ADECOMP,
+        ID_CB_LOSTR, ID_CB_ADUMP, ID_CB_AVM, ID_CB_DCHK, ID_CB_NOLAZY, ID_CB_NOAT,
+        ID_CB_DN_CALLI, ID_CB_DN_OBJRET, ID_CB_DN_LOCALS, ID_CB_DN_ABP,
+        ID_CB_DN_ANTIDNSPY, ID_CB_DN_ANTITOOL, ID_CB_DN_JUNKSCALE, ID_CB_DN_POISON,
+        ID_CB_OVERLAY_JUNK, ID_CB_NT_CALLI, ID_CB_NT_JUNK,
+    ]
+}
+
+impl App {
+    /// window hosting a given flag id (grid vs dropdown popup)
+    fn flag_hwnd(&self, id: i32) -> HWND {
+        if is_popup_flag(id) { self.popup } else { self.hwnd }
+    }
+}
+
+/// check/uncheck a flag wherever it lives
+fn check_flag(app: &App, id: i32, val: i32) {
+    unsafe {
+        let h = app.flag_hwnd(id);
+        if !h.is_null() {
+            CheckDlgButton(h, id, val as u32);
+        }
+    }
+}
+
+/// checked state, whichever window hosts the flag
+fn flag_checked(app: &App, id: i32) -> bool {
+    unsafe {
+        let h = app.flag_hwnd(id);
+        !h.is_null() && IsDlgButtonChecked(h, id) == 1
+    }
+}
+
+/// enabled + checked (the emit predicate - same rule as the grid boxes)
+fn flag_enabled_checked(app: &App, id: i32) -> bool {
+    unsafe {
+        let parent = app.flag_hwnd(id);
+        let h = GetDlgItem(parent, id);
+        !h.is_null() && IsDlgButtonChecked(parent, id) == 1 && IsWindowEnabled(h) != 0
+    }
+}
+
+/// enable/disable a flag box wherever it lives
+fn enable_flag(app: &App, id: i32, on: bool) {
+    unsafe {
+        let h = GetDlgItem(app.flag_hwnd(id), id);
+        if let Some(h) = h.as_mut() {
+            EnableWindow(h, if on { 1 } else { 0 });
+        }
+    }
+}
+
+// dropdown scroll state (single popup per process): current offset, the
+// content height, the header height, and the DPI scale (all physical px).
+// Children are positioned by popup_item_rect() on EVERY scroll - no
+// ScrollWindowEx: its SW_SCROLLCHILDREN path moved partially-clipped
+// children inconsistently (observed: overlapping checkboxes + an empty
+// band at the top after dragging the thumb).
+static POPUP_SCROLL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static POPUP_CONTENT_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static POPUP_HDR_H: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static POPUP_DPI: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(96);
+
+/// one source of truth for a dropdown checkbox's placement (physical px):
+/// 2 columns x 11 rows, `off` = current scroll offset
+fn popup_item_rect(i: usize, off: i32, dpi: i32) -> (i32, i32, i32, i32) {
+    unsafe {
+        let s = |v: i32| MulDiv(v, dpi, 96);
+        let col = (i / 11) as i32;
+        let row = (i % 11) as i32;
+        (s(16) + col * s(318), s(44) + row * s(32) - off, s(308), s(26))
+    }
+}
+
+/// scroll the popup content to a new offset: clamp, then reposition every
+/// checkbox from the shared layout (repaint included in MoveWindow)
+fn popup_scroll_to(hwnd: HWND, new_off: i32) {
+    unsafe {
+        use std::sync::atomic::Ordering::Relaxed;
+        let hdr = POPUP_HDR_H.load(Relaxed);
+        let content = POPUP_CONTENT_H.load(Relaxed);
+        let dpi = POPUP_DPI.load(Relaxed);
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetClientRect(hwnd, &mut rc);
+        let max_off = (content - (rc.bottom - hdr)).max(0);
+        let off = new_off.clamp(0, max_off);
+        POPUP_SCROLL.store(off, Relaxed);
+        for (i, &id) in popup_flags().iter().enumerate() {
+            let h = GetDlgItem(hwnd, id);
+            if h.is_null() { continue }
+            let (x, y, w, hgt) = popup_item_rect(i, off, dpi);
+            MoveWindow(h, x, y, w, hgt, 1);
+        }
+        // repaint the strip the children vacated (bottom after scrolling
+        // down, top after scrolling up)
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+        let si = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_POS,
+            nMin: 0, nMax: 0, nPage: 0,
+            nPos: off,
+            nTrackPos: 0,
+        };
+        SetScrollInfo(hwnd, 1, &si, 1); // SB_VERT = 1
+    }
+}
+
+/// dropdown popup window procedure: white panel, and checkbox commands are
+/// forwarded to the main window so mutual exclusion / the selected-count
+/// label update in one place.
+unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = [0u8; 96];
+            let hdc = BeginPaint(hwnd, ps.as_mut_ptr() as *mut core::ffi::c_void);
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(hwnd, &mut rc);
+            let bg = CreateSolidBrush(COLOR_PANEL);
+            FillRect(hdc, &rc, bg);
+            DeleteObject(bg as HGDIOBJ);
+            // the header is a topmost STATIC child (white, opaque): scrolled
+            // checkboxes slide UNDER it instead of painting over the title
+            EndPaint(hwnd, ps.as_ptr() as *const core::ffi::c_void);
+            return 0;
+        }
+        WM_CTLCOLORSTATIC => {
+            // header STATIC: opaque white bg + themed text
+            use std::sync::OnceLock;
+            static BRUSH: OnceLock<isize> = OnceLock::new();
+            let br = *BRUSH.get_or_init(|| unsafe { CreateSolidBrush(COLOR_PANEL) as isize });
+            let hdc = wparam as HDC;
+            SetBkMode(hdc, 1); // TRANSPARENT
+            SetTextColor(hdc, COLOR_TEXT);
+            return br as LRESULT;
+        }
+        WM_KEYDOWN => {
+            if wparam == VK_ESCAPE {
+                let parent = GetParent(hwnd);
+                let app = get_window_ptr(parent) as *mut App;
+                if let Some(a) = app.as_mut() {
+                    close_popup(a);
+                }
+            }
+            return 0;
+        }
+        WM_VSCROLL => {
+            use std::sync::atomic::Ordering::Relaxed;
+            let code = wparam & 0xFFFF;
+            let cur = POPUP_SCROLL.load(Relaxed);
+            let line = 32;
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(hwnd, &mut rc);
+            let page = (rc.bottom - POPUP_HDR_H.load(Relaxed)).max(line);
+            let next = match code as usize {
+                SB_LINEUP => cur - line,
+                SB_LINEDOWN => cur + line,
+                SB_PAGEUP => cur - page,
+                SB_PAGEDOWN => cur + page,
+                SB_TOP => 0,
+                SB_BOTTOM => i32::MAX,
+                SB_THUMBTRACK | SB_THUMBPOSITION => (wparam >> 16) as u16 as i32,
+                _ => cur,
+            };
+            popup_scroll_to(hwnd, next);
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            let delta = (wparam >> 16) as u16 as i16 as i32;
+            let cur = POPUP_SCROLL.load(std::sync::atomic::Ordering::Relaxed);
+            popup_scroll_to(hwnd, cur - (delta / 120) * 32);
+            return 0;
+        }
+        WM_COMMAND => {
+            let parent = GetParent(hwnd);
+            SendMessageW(parent, WM_COMMAND, wparam, lparam);
+            return 0;
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_popup_class() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let class = to_wide("ExeObfMorePopup");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(std::mem::transmute(popup_wndproc as usize)),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: GetModuleHandleW(std::ptr::null()),
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+    }
+}
+
+/// create the dropdown popup and its checkboxes (called once, lazily)
+fn create_popup(app: &mut App) {
+    unsafe {
+        ensure_popup_class();
+        let dpi = app.dpi as i32;
+        let s = |v: i32| MulDiv(v, dpi, 96);
+        let w = s(640);
+        let hdr = 36;                 // pinned header band (design px)
+        let rows_h = 11 * 32;         // 11 rows of checkboxes
+        let view_h = 36 + 7 * 32;     // 7 rows visible -> scrollbar for the rest
+        let content = hdr + rows_h;
+        let h = s(view_h);
+        let popup = CreateWindowExW(
+            0,
+            to_wide("ExeObfMorePopup").as_ptr(),
+            std::ptr::null(),
+            WS_POPUP | WS_BORDER | WS_VSCROLL,
+            0, 0, w, h,
+            app.hwnd,
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        POPUP_SCROLL.store(0, std::sync::atomic::Ordering::Relaxed);
+        POPUP_HDR_H.store(s(hdr), std::sync::atomic::Ordering::Relaxed);
+        POPUP_CONTENT_H.store(s(content), std::sync::atomic::Ordering::Relaxed);
+        POPUP_DPI.store(dpi, std::sync::atomic::Ordering::Relaxed);
+        app.popup = popup;
+        if popup.is_null() {
+            return;
+        }
+        let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | 0x3; // BS_CHECKBOX|BS_AUTOCHECKBOX
+        // scroll range: content below the header vs the visible band
+        let si = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE,
+            nMin: 0,
+            nMax: s(content) - 1,
+            nPage: (s(view_h) - s(hdr)) as u32,
+            nPos: 0,
+            nTrackPos: 0,
+        };
+        SetScrollInfo(popup, 1, &si, 1);
+        let labels: [(i32, &str); 22] = [
+            (ID_CB_DNF, "--dotnet-flatten"),
+            (ID_CB_DNLZ, "--dotnet-lazy-decrypt"),
+            (ID_CB_MORD, "--member-order"),
+            (ID_CB_PROXY, "--dotnet-ref-proxy"),
+            (ID_CB_ADECOMP, "--anti-decompile"),
+            (ID_CB_LOSTR, "--low-entropy-strings"),
+            (ID_CB_ADUMP, "--anti-dump"),
+            (ID_CB_AVM, "--anti-vm"),
+            (ID_CB_DCHK, "--decoy-checks"),
+            (ID_CB_NOLAZY, "--no-lazy-decrypt"),
+            (ID_CB_NOAT, "--no-anti-tamper"),
+            (ID_CB_DN_CALLI, "--dotnet-calli"),
+            (ID_CB_DN_OBJRET, "--dotnet-object-return"),
+            (ID_CB_DN_LOCALS, "--dotnet-locals-encode"),
+            (ID_CB_DN_ABP, "--dotnet-anti-breakpoints"),
+            (ID_CB_DN_ANTIDNSPY, "--dotnet-antidnspy"),
+            (ID_CB_DN_ANTITOOL, "--dotnet-anti-tooling"),
+            (ID_CB_DN_JUNKSCALE, "--dotnet-junk-scale 100"),
+            (ID_CB_DN_POISON, "--dotnet-poison"),
+            (ID_CB_OVERLAY_JUNK, "--overlay-junk-kb 64"),
+            (ID_CB_NT_CALLI, "--native-calli"),
+            (ID_CB_NT_JUNK, "--native-junk"),
+        ];
+        for (i, (id, label)) in labels.iter().enumerate() {
+            let (x, y, w, hgt) = popup_item_rect(i, 0, dpi);
+            let hbtn = CreateWindowExW(
+                0,
+                to_wide("BUTTON").as_ptr(),
+                to_wide(label).as_ptr(),
+                style,
+                x, y, w, hgt,
+                popup,
+                *id as HMENU,
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            );
+            SendMessageW(hbtn, WM_SETFONT, app.hfont as WPARAM, 1);
+            CheckDlgButton(popup, *id, 0); // all default OFF
+        }
+        // header LAST so it sits on top of the z-order: opaque cover that
+        // scrolled checkboxes disappear under (never over the title)
+        let header = CreateWindowExW(
+            0,
+            to_wide("STATIC").as_ptr(),
+            to_wide("Additional options  (apply on top of the grid selection)").as_ptr(),
+            WS_CHILD | WS_VISIBLE, // SS_LEFT = 0x00
+            0, 0, w, s(hdr),
+            popup,
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        SendMessageW(header, WM_SETFONT, app.hfont as WPARAM, 1);
+    }
+}
+
+/// update the dropdown button label with the live selected count
+fn refresh_more_label(app: &App) {
+    unsafe {
+        let n = popup_flags().iter().filter(|&&id| flag_enabled_checked(app, id)).count();
+        let text = if n > 0 { format!("More options ({}) ▾", n) } else { "More options ▾".into() };
+        let btn = GetDlgItem(app.hwnd, ID_BTN_MORE);
+        if !btn.is_null() {
+            SetWindowTextW(btn, to_wide(&text).as_ptr());
+        }
+    }
+}
+
+fn close_popup(app: &mut App) {
+    unsafe {
+        if !app.popup.is_null() {
+            ShowWindow(app.popup, SW_HIDE);
+        }
+        ReleaseCapture();
+        app.popup_open = false;
+    }
+}
+
+/// place the open dropdown under the More button (flips above near the
+/// bottom of the main window). Called on open and whenever the main window
+/// moves, so the dropdown tracks its owner like a real combo popup.
+fn position_popup(app: &App) {
+    unsafe {
+        let btn = GetDlgItem(app.hwnd, ID_BTN_MORE);
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(btn, &mut rc);
+        let mut prc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(app.popup, &mut prc);
+        let pw = prc.right - prc.left;
+        let ph = prc.bottom - prc.top;
+        let mut mrc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(app.hwnd, &mut mrc);
+        let mut y = rc.bottom + 2;
+        if y + ph > mrc.bottom && rc.top - ph - 2 >= mrc.top {
+            y = rc.top - ph - 2;
+        }
+        SetWindowPos(app.popup, std::ptr::null_mut(), rc.left, y, pw, ph, SWP_SHOWWINDOW);
+    }
+}
+
+fn toggle_popup(app: &mut App) {
+    unsafe {
+        if app.popup.is_null() {
+            create_popup(app);
+            // apply the current enable/disable state to the new checkboxes
+            update_switch_state(app);
+            sync_max_checks(app);
+        }
+        if app.popup_open {
+            close_popup(app);
+            return;
+        }
+        // reset the scroll position (a previous session may have left it
+        // scrolled) - repositions every checkbox from the shared layout
+        popup_scroll_to(app.popup, 0);
+        position_popup(app);
+        app.popup_open = true;
+        // focus the popup itself so Esc / scroll keys reach its wndproc; the
+        // checkboxes remain fully mouse-operable (focus is not needed)
+        SetFocus(app.popup);
+    }
+}
 
 /// compute panel rects from the actual client size (design margins 20, gap 20)
 fn layout_panels(app: &mut App, cw: i32, ch: i32) {
@@ -116,14 +520,10 @@ fn layout_children(app: &App, cw: i32, ch: i32) {
             }
         };
         // ordering: --max-protection heads the grid, --weave sits beside it,
-        // then the universal layers, the .NET layers, the native layers, the
-        // general-purpose opt-ins, then the --no-* opt-outs (enabled
-        // under max: each drops one max layer, whose indicator box then shows
-        // unchecked + disabled), and --av-safe on the final row.
-        // Redundant/niche flags stay CLI + Extra-arguments options rather than
-        // grid rows: --obfuscate-code (CLI default ON), --hide-arrays (engine
-        // disabled), --vm-entry / --embed-dependencies (niche), --no-flatten /
-        // --no-ref-proxy / --no-member-order (rarely needed opt-outs).
+        // then the universal layers, then the core native layers. The niche /
+        // less-common switches (experimental .NET transforms, the --no-*
+        // opt-outs, and the whole BitMono set) live in the "More options"
+        // dropdown (ID_BTN_MORE) - same checked/enabled logic, popup parent.
         pos(ID_CB_MAX,      xs[0], ys[0], bw);
         pos(ID_CB_WEAVE,    xs[1], ys[0], bw);
         pos(ID_CB_PROTECT,  xs[2], ys[0], bw);
@@ -131,28 +531,16 @@ fn layout_children(app: &App, cw: i32, ch: i32) {
         pos(ID_CB_DEBUG,    xs[1], ys[1], bw);
         pos(ID_CB_FUNCS,    xs[2], ys[1], bw);
         pos(ID_CB_RES,      xs[0], ys[2], bw);
-        pos(ID_CB_ADECOMP,  xs[1], ys[2], bw);
-        pos(ID_CB_DNF,      xs[2], ys[2], bw);
-        pos(ID_CB_DNLZ,     xs[0], ys[3], bw);
-        pos(ID_CB_DVM,      xs[1], ys[3], bw);
-        pos(ID_CB_CONST,    xs[2], ys[3], bw);
-        pos(ID_CB_ECODE,    xs[0], ys[4], bw);
-        pos(ID_CB_ADV,      xs[1], ys[4], bw);
-        pos(ID_CB_MORD,     xs[2], ys[4], bw);
-        pos(ID_CB_PROXY,    xs[0], ys[5], bw);
-        pos(ID_CB_LOSTR,    xs[1], ys[5], bw);
-        pos(ID_CB_ADUMP,    xs[2], ys[5], bw);
-        pos(ID_CB_STEALTH,  xs[0], ys[6], bw);
-        pos(ID_CB_AVM,      xs[1], ys[6], bw);
-        pos(ID_CB_DCHK,     xs[2], ys[6], bw);
-        pos(ID_CB_NOVM,     xs[0], ys[7], bw);
-        pos(ID_CB_NOLAZY,   xs[1], ys[7], bw);
-        pos(ID_CB_NOAT,     xs[2], ys[7], bw);
-        pos(ID_CB_AVS,      xs[0], ys[8], bw);
+        pos(ID_CB_ECODE,    xs[1], ys[2], bw);
+        pos(ID_CB_ADV,      xs[2], ys[2], bw);
+        pos(ID_CB_STEALTH,  xs[0], ys[3], bw);
+        pos(ID_CB_NOVM,     xs[1], ys[3], bw);
+        pos(ID_CB_AVS,      xs[2], ys[3], bw);
+        pos(ID_BTN_MORE,    xs[0], ys[4], bw);
 
         // extra-arguments edit: full width, under its label row
         if let Some(h) = (GetDlgItem(app.hwnd, ID_EDIT_EXTRA)).as_mut() {
-            MoveWindow(h, app.s(20), app.s(540), cw - app.s(40), app.s(26), 1);
+            MoveWindow(h, app.s(20), app.s(414), cw - app.s(40), app.s(26), 1);
         }
         let btn_h = app.s(42);
         let start_w = app.s(150);
@@ -167,6 +555,11 @@ fn layout_children(app: &App, cw: i32, ch: i32) {
 
 fn create_controls(hwnd: HWND, app: &App) {
     unsafe {
+        // dropdown popup first: the moved (niche) flags are its children, and
+        // the state-sync code below routes by flag id. Reborrow from the
+        // window's own owner pointer (edition 2024 forbids &->&mut casts).
+        let app_ptr = get_window_ptr(hwnd) as *mut App;
+        create_popup(&mut *app_ptr);
         // 0x3 = BS_CHECKBOX|BS_AUTOCHECKBOX. On current Windows builds a bare
         // BS_AUTOCHECKBOX (0x2) accepts BM_SETCHECK but NEVER auto-toggles on
         // click - the checkboxes look alive but are stuck. Nibble 0x3 keeps
@@ -208,44 +601,14 @@ fn create_controls(hwnd: HWND, app: &App) {
         // default (disable via --no-obfuscate-code in Extra arguments).
         mk("--encrypt-code", ID_CB_ECODE);
         mk("--advanced-protection", ID_CB_ADV);
-        // --anti-decompile (.NET): invalid-CA trap that aborts ILSpy/dnSpy.
-        // Defaults OFF: reflecting over ALL assembly custom attributes throws
-        // on the trap row (the mechanism), and it does not combine with the
-        // cctor-based layers (--encrypt-functions/--encrypt-resources/
-        // --max-protection) - the CLI gates those combinations.
-        mk("--anti-decompile", ID_CB_ADECOMP);
-        CheckDlgButton(hwnd, ID_CB_ADECOMP, 0);
-        // --dotnet-flatten (.NET): state-machine control-flow flattening.
-        // Defaults OFF: it is an experimental layer that only rewrites the
-        // eligible subset of methods; the rest of the pipeline is unchanged.
-        mk("--dotnet-flatten", ID_CB_DNF);
-        CheckDlgButton(hwnd, ID_CB_DNF, 0);
-        // --dotnet-lazy-decrypt: per-function on-demand body decryption.
-        // Defaults OFF (opt-in experimental layer, exe-only).
-        mk("--dotnet-lazy-decrypt", ID_CB_DNLZ);
-        CheckDlgButton(hwnd, ID_CB_DNLZ, 0);
+        // Niche / less-common flags (anti-decompile, dotnet-flatten,
+        // lazy-decrypt, member-order, ref-proxy, low-entropy, anti-dump,
+        // anti-vm, decoy-checks, the --no-* opt-outs) and the whole BitMono
+        // set live in the "More options" dropdown - created above with all
+        // defaults OFF. Same checked/enabled logic, popup parent.
         // --vm-entry and --embed-dependencies are CLI / Extra-arguments
         // options (niche deployment choices); --hide-arrays is disabled in the
         // engine (CLR rejects the rebuilt metadata) and has no checkbox.
-        // --member-order (.NET): shuffle MethodDef/FieldDef rows within each
-        // type so related members are no longer adjacent. INCLUDED in
-        // --max-protection (use --no-member-order to drop it); standalone OFF.
-        mk("--member-order", ID_CB_MORD);
-        CheckDlgButton(hwnd, ID_CB_MORD, 0);
-        // --dotnet-ref-proxy (.NET): route call/callvirt sites through static
-        // proxy methods. INCLUDED in --max-protection (use --no-ref-proxy to
-        // drop it); standalone OFF.
-        mk("--dotnet-ref-proxy", ID_CB_PROXY);
-        CheckDlgButton(hwnd, ID_CB_PROXY, 0);
-        // --low-entropy-strings (.NET): MurkyStrings-style junk-char insertion
-        // so encoded strings stay low-entropy (evades entropy-based AV). OFF.
-        mk("--low-entropy-strings", ID_CB_LOSTR);
-        CheckDlgButton(hwnd, ID_CB_LOSTR, 0);
-        // --anti-dump (native + .NET): wipe the loaded image's headers in
-        // memory at startup so dumpers cannot anchor on the image base.
-        // Off by default (aggressive); not part of --max-protection.
-        mk("--anti-dump", ID_CB_ADUMP);
-        CheckDlgButton(hwnd, ID_CB_ADUMP, 0);
         // --dotnet-vm (.NET): compile eligible methods (static int32-family
         // computation) into a per-build randomized custom bytecode interpreted
         // by an injected VM - the logic never exists as IL in the file.
@@ -262,31 +625,10 @@ fn create_controls(hwnd: HWND, app: &App) {
         // --max-protection; as a standalone switch it defaults OFF.
         mk("--dotnet-consts-array", ID_CB_CONST);
         CheckDlgButton(hwnd, ID_CB_CONST, 0);
-        // --no-* opt-outs: drop a single layer from --max-protection on inputs
-        // where it misbehaves. All default OFF; NOT greyed out by max-protection.
-        // The three opt-outs most likely to be needed in the field stay on
-        // the grid; --no-flatten, --no-ref-proxy and --no-member-order live in
-        // the Extra-arguments box.
+        // --no-vm stays on the grid (the most commonly needed opt-out);
+        // --no-lazy-decrypt and --no-anti-tamper moved to the dropdown.
         mk("--no-vm", ID_CB_NOVM);
         CheckDlgButton(hwnd, ID_CB_NOVM, 0);
-        mk("--no-lazy-decrypt", ID_CB_NOLAZY);
-        CheckDlgButton(hwnd, ID_CB_NOLAZY, 0);
-        mk("--no-anti-tamper", ID_CB_NOAT);
-        CheckDlgButton(hwnd, ID_CB_NOAT, 0);
-        // --anti-vm (native x64/x86 + .NET): CPUID hypervisor vendor,
-        // anti-sandbox heuristics (sleep-acceleration, core/RAM thresholds,
-        // VM-guest process scan), guest services and driver artifacts.
-        // Defaults OFF: it DENIES the app inside any VM, including a
-        // legitimate user's - a deployment decision, not an obfuscation
-        // layer, so it is also never part of --max-protection.
-        mk("--anti-vm", ID_CB_AVM);
-        CheckDlgButton(hwnd, ID_CB_AVM, 0);
-        // --decoy-checks (.NET + native): fake ValidateLicense/VerifyActivation
-        // routines with convincing failure strings - a cracker patching the
-        // obvious check changes nothing. Off by default (misdirection layer,
-        // stacks on top of every real layer incl. max-protection).
-        mk("--decoy-checks", ID_CB_DCHK);
-        CheckDlgButton(hwnd, ID_CB_DCHK, 0);
         // --weave (.NET): split integer statement-runs into interpreter-
         // executed fragments with a keyed channel; the logic never exists
         // as plain IL. Defaults ON: the engine gates inapplicable combos
@@ -313,29 +655,34 @@ fn create_controls(hwnd: HWND, app: &App) {
         );
         SendMessageW(start, WM_SETFONT, app.hfont as WPARAM, 1);
 
+        // the "More options" dropdown button (standard themed push button)
+        let more = CreateWindowExW(
+            0,
+            to_wide("BUTTON").as_ptr(),
+            to_wide("More options ▾").as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            0, 0, 10, 10, // positioned by layout_children
+            hwnd, ID_BTN_MORE as HMENU, GetModuleHandleW(std::ptr::null()), std::ptr::null_mut(),
+        );
+        SendMessageW(more, WM_SETFONT, app.hfont as WPARAM, 1);
+
         // max-protection defaults ON: grey out the individual layer boxes now
         // (update_switch_state also re-applies this after drops and on reset).
-        // The list must mirror update_switch_state's max_layers EXACTLY -
-        // the old list omitted DVM/CONST, so at startup those two showed
-        // enabled+unchecked under max while a later max click showed them
-        // greyed+checked (two different states for the same profile).
+        // The list must mirror update_switch_state's max_layers EXACTLY.
         if IsDlgButtonChecked(hwnd, ID_CB_MAX) == 1 {
             for id in [ID_CB_PROTECT, ID_CB_TAMPER, ID_CB_DEBUG, ID_CB_FUNCS,
                        ID_CB_RES, ID_CB_ECODE, ID_CB_ADV, ID_CB_DNF, ID_CB_DNLZ,
                        ID_CB_DVM, ID_CB_CONST, ID_CB_MORD, ID_CB_PROXY] {
-                // NOTE: combinable opt-in layers (stealth, low-entropy,
-                // anti-dump, anti-vm, decoy-checks, weave) are intentionally
-                // NOT greyed here - they stack on top of max (matches
-                // update_switch_state)
-                if let Some(h) = (GetDlgItem(hwnd, id)).as_mut() {
-                    EnableWindow(h, 0);
-                }
+                // NOTE: combinable opt-in layers (stealth, weave, and every
+                // dropdown opt-in) are intentionally NOT greyed here - they
+                // stack on top of max (matches update_switch_state)
+                enable_flag(&*app, id, false);
             }
             // startup indicator sync: with max on, every max layer box shows
             // CHECKED (dnf/dnlz/dvm/const default off only as STANDALONE
             // switches) - without this they sat unchecked until the first
             // drop, contradicting what --max-protection actually applies
-            sync_max_checks(hwnd);
+            sync_max_checks(&*app);
         }
         let reset = CreateWindowExW(
             0,
@@ -368,10 +715,10 @@ fn create_controls(hwnd: HWND, app: &App) {
 /// Under --max-protection the layer boxes are disabled INDICATORS: checked
 /// when the layer applies, unchecked when its --no- opt-out is checked
 /// (max + --no-X -> X shows disabled + unchecked). No-op when max is off.
-fn sync_max_checks(hwnd: HWND) {
+fn sync_max_checks(app: &App) {
     unsafe {
-        if IsDlgButtonChecked(hwnd, ID_CB_MAX) != 1 { return; }
-        let no = |id: i32| id != 0 && IsDlgButtonChecked(hwnd, id) == 1;
+        if IsDlgButtonChecked(app.hwnd, ID_CB_MAX) != 1 { return; }
+        let no = |id: i32| id != 0 && flag_checked(app, id);
         for (layer, opt_out) in [
             (ID_CB_PROTECT, 0), (ID_CB_TAMPER, ID_CB_NOAT), (ID_CB_DEBUG, 0),
             (ID_CB_FUNCS, 0), (ID_CB_RES, 0), (ID_CB_ECODE, 0), (ID_CB_ADV, 0),
@@ -379,10 +726,10 @@ fn sync_max_checks(hwnd: HWND) {
             (ID_CB_DVM, ID_CB_NOVM), (ID_CB_CONST, 0),
             (ID_CB_MORD, 0), (ID_CB_PROXY, 0),
         ] {
-            CheckDlgButton(hwnd, layer, if no(opt_out) { 0 } else { 1 });
+            check_flag(app, layer, if no(opt_out) { 0 } else { 1 });
         }
         // anti-decompile is gated off under max regardless of its opt-out
-        CheckDlgButton(hwnd, ID_CB_ADECOMP, 0);
+        check_flag(app, ID_CB_ADECOMP, 0);
     }
 }
 
@@ -415,14 +762,12 @@ fn extra_args(hwnd: HWND) -> Vec<String> {
     }
 }
 
-fn selected_switches(hwnd: HWND) -> Vec<&'static str> {
+fn selected_switches(app: &App) -> Vec<&'static str> {
     let mut v = Vec::new();
     unsafe {
-        // disabled boxes are inapplicable to the dropped set - never emit them
-        let on = |id: i32| {
-            let h = GetDlgItem(hwnd, id);
-            !h.is_null() && IsDlgButtonChecked(hwnd, id) == 1 && IsWindowEnabled(h) != 0
-        };
+        // disabled boxes are inapplicable to the dropped set - never emit
+        // them; flags live on the grid OR in the dropdown popup
+        let on = |id: i32| flag_enabled_checked(app, id);
         // --av-safe is a complete replacement profile (all other boxes are
         // disabled while it is checked)
         if on(ID_CB_AVS) {
@@ -451,6 +796,19 @@ fn selected_switches(hwnd: HWND) -> Vec<&'static str> {
         if on(ID_CB_WEAVE) { v.push("--weave"); }
         if on(ID_CB_DVM) { v.push("--dotnet-vm"); }
         if on(ID_CB_CONST) { v.push("--dotnet-consts-array"); }
+        // BitMono-parity opt-ins (dropdown); they stack on max like the other
+        // combinable layers, so they are emitted before the max early-return
+        if on(ID_CB_DN_CALLI) { v.push("--dotnet-calli"); }
+        if on(ID_CB_DN_OBJRET) { v.push("--dotnet-object-return"); }
+        if on(ID_CB_DN_LOCALS) { v.push("--dotnet-locals-encode"); }
+        if on(ID_CB_DN_ABP) { v.push("--dotnet-anti-breakpoints"); }
+        if on(ID_CB_DN_ANTIDNSPY) { v.push("--dotnet-antidnspy"); }
+        if on(ID_CB_DN_ANTITOOL) { v.push("--dotnet-anti-tooling"); }
+        if on(ID_CB_DN_JUNKSCALE) { v.push("--dotnet-junk-scale"); v.push("100"); }
+        if on(ID_CB_DN_POISON) { v.push("--dotnet-poison"); }
+        if on(ID_CB_OVERLAY_JUNK) { v.push("--overlay-junk-kb"); v.push("64"); }
+        if on(ID_CB_NT_CALLI) { v.push("--native-calli"); }
+        if on(ID_CB_NT_JUNK) { v.push("--native-junk"); }
         // the max-enabled layers below are implied by --max-protection, so
         // they are only emitted when max is OFF
         if max { return v; }
@@ -507,6 +865,10 @@ fn update_switch_state(app: &App) {
     let opt_in = [
         ID_CB_STEALTH, ID_CB_LOSTR, ID_CB_ADUMP, ID_CB_AVM, ID_CB_DCHK,
         ID_CB_WEAVE,
+        // dropdown (popup) opt-ins: same stacking rule as the grid
+        ID_CB_DN_CALLI, ID_CB_DN_OBJRET, ID_CB_DN_LOCALS, ID_CB_DN_ABP,
+        ID_CB_DN_ANTIDNSPY, ID_CB_DN_ANTITOOL, ID_CB_DN_JUNKSCALE, ID_CB_DN_POISON,
+        ID_CB_OVERLAY_JUNK, ID_CB_NT_CALLI, ID_CB_NT_JUNK,
     ];
     // anti-decompile conflicts with max (gated off) -> greyed under max too
     let all = [max_layers.as_slice(), opt_in.as_slice(), &[ID_CB_ADECOMP, ID_CB_MAX, ID_CB_AVS]].concat();
@@ -574,6 +936,14 @@ fn update_switch_state(app: &App) {
                 ID_CB_AVM => app.mode != Mode::Compress && (any_native || any_dotnet),
                 // decoy checks: .NET metadata decoys or a native decoy section
                 ID_CB_DCHK => app.mode != Mode::Compress && (any_native || any_dotnet),
+                // BitMono IL/metadata passes: managed assemblies only
+                ID_CB_DN_CALLI | ID_CB_DN_OBJRET | ID_CB_DN_LOCALS | ID_CB_DN_ABP
+                | ID_CB_DN_ANTIDNSPY | ID_CB_DN_ANTITOOL | ID_CB_DN_JUNKSCALE
+                | ID_CB_DN_POISON => any_dotnet,
+                // PE-overlay junk: any PE image
+                ID_CB_OVERLAY_JUNK => any_native || any_dotnet,
+                // native CallToCalli analogs: unmanaged PEs only
+                ID_CB_NT_CALLI | ID_CB_NT_JUNK => any_native,
                 // IL weaving for .NET; the native engine (DLLs, exported
                 // call paths - the verified surface) for native libraries;
                 // native exes take no layer (opt-in via EXEOBF_NWEAVE)
@@ -587,9 +957,8 @@ fn update_switch_state(app: &App) {
     };
     unsafe {
         for (id, ok) in applicable {
-            if let Some(h) = (GetDlgItem(app.hwnd, id)).as_mut() {
-                EnableWindow(h, if ok { 1 } else { 0 });
-            }
+            // grid boxes and dropdown boxes share the rule
+            enable_flag(app, id, ok);
         }
         // av-safe owns the entire flag set: grey every individual layer box,
         // max-protection, and the --no-* opt-outs while it is active.
@@ -599,9 +968,7 @@ fn update_switch_state(app: &App) {
                 .chain(opt_in.iter())
                 .chain([ID_CB_ADECOMP, ID_CB_MAX, ID_CB_NOVM, ID_CB_NOLAZY, ID_CB_NOAT].iter())
             {
-                if let Some(h) = (GetDlgItem(app.hwnd, id)).as_mut() {
-                    EnableWindow(h, 0);
-                }
+                enable_flag(app, id, false);
             }
         }
         // max-protection checked -> grey ONLY the layers it enables (plus the
@@ -610,15 +977,13 @@ fn update_switch_state(app: &App) {
         let max_on = !av_on && IsDlgButtonChecked(app.hwnd, ID_CB_MAX) == 1;
         if max_on {
             for &id in max_layers.iter().chain([ID_CB_ADECOMP].iter()) {
-                if let Some(h) = (GetDlgItem(app.hwnd, id)).as_mut() {
-                    EnableWindow(h, 0);
-                }
+                enable_flag(app, id, false);
             }
         }
     }
     // disabled layer boxes double as max-profile indicators (a checked --no-
     // opt-out shows its layer unchecked); keep them in step after drops/reset
-    sync_max_checks(app.hwnd);
+    sync_max_checks(app);
 }
 
 fn draw_panel(hdc: HDC, rc: &RECT, enabled: bool, active: bool, hover: bool, accent: u32,
@@ -738,21 +1103,21 @@ fn paint(hwnd: HWND, app: &App) {
             Mode::Obfuscate => "Press Start, then choose where to save the obfuscated output",
             Mode::Compress => "Press Start, then choose where to save the compressed payload",
         };
-        // label for the extra-arguments box (y=516..536)
+        // label directly ABOVE the extra-arguments box (box sits at y=414..440)
         let mut rc_lbl = RECT {
             left: app.s(22),
-            top: app.s(516),
+            top: app.s(386),
             right: rc2.right - app.s(20),
-            bottom: app.s(536),
+            bottom: app.s(408),
         };
         let lw = to_wide("Extra arguments (optional) - licensing and other value flags, passed to every job:");
         DrawTextW(hdc, lw.as_ptr(), -1, &mut rc_lbl, 0 | DT_SINGLELINE | DT_NOPREFIX); // DT_LEFT = 0
-        // status hint below the box (y=572..600), above the buttons
+        // status hint below the box (y=448..472)
         let mut rc_hint = RECT {
             left: app.s(20),
-            top: app.s(572),
+            top: app.s(448),
             right: rc2.right - app.s(20),
-            bottom: app.s(600),
+            bottom: app.s(472),
         };
         let hw = to_wide(hint);
         DrawTextW(hdc, hw.as_ptr(), -1, &mut rc_hint, DT_CENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -786,10 +1151,12 @@ fn draw_start_button(app: &App, dis: *mut DRAWITEMSTRUCT) {
 }
 
 fn reset(app: &mut App) {
+    close_popup(app);
     app.mode = Mode::None;
     app.files.clear();
     app.folder_input = None;
     update_switch_state(app);
+    refresh_more_label(app);
     unsafe { InvalidateRect(app.hwnd, std::ptr::null(), 1) };
 }
 
@@ -869,11 +1236,12 @@ fn on_start(app: &mut App) {
     if app.running {
         return;
     }
+    close_popup(app);
     if app.mode == Mode::None || (app.files.is_empty() && app.folder_input.is_none()) {
         msg_box(app.hwnd, "Drop files onto one of the panels first.", MB_ICONINFORMATION);
         return;
     }
-    let switches = selected_switches(app.hwnd);
+    let switches = selected_switches(app);
     let mut main_entry_sel: Option<String> = None;
 
     let output: OutputChoice = match app.mode {
@@ -1142,10 +1510,52 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_SIZE => {
                 if let Some(app) = (get_window_ptr(hwnd) as *mut App).as_mut() {
+                    close_popup(app);
                     let cw = (lparam as u16) as i16 as i32;
                     let ch = (lparam >> 16) as u16 as i16 as i32;
                     layout_panels(app, cw, ch);
                     layout_children(app, cw, ch);
+                }
+                return 0;
+            }
+            WM_ACTIVATE => {
+                // click / tab to another window closes the dropdown, unless
+                // the activation is going to the popup itself
+                if (wparam & 0xFFFF) == WA_INACTIVE as WPARAM {
+                    if let Some(app) = (get_window_ptr(hwnd) as *mut App).as_mut() {
+                        if app.popup_open && lparam as HWND != app.popup {
+                            close_popup(app);
+                        }
+                    }
+                }
+                return 0;
+            }
+            WM_MOVE => {
+                // the dropdown is a popup (not a child), so it does not follow
+                // the main window by itself - dock it back under the button
+                if let Some(app) = (get_window_ptr(hwnd) as *mut App).as_mut() {
+                    if app.popup_open && !app.popup.is_null() {
+                        position_popup(app);
+                    }
+                }
+                return 0;
+            }
+            WM_KEYDOWN => {
+                if wparam == VK_ESCAPE as WPARAM {
+                    if let Some(app) = (get_window_ptr(hwnd) as *mut App).as_mut() {
+                        if app.popup_open {
+                            close_popup(app);
+                        }
+                    }
+                }
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                // a click that reaches the main window is outside the popup
+                if let Some(app) = (get_window_ptr(hwnd) as *mut App).as_mut() {
+                    if app.popup_open {
+                        close_popup(app);
+                    }
                 }
                 return 0;
             }
@@ -1217,7 +1627,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if app.is_null() {
                     return 0;
                 }
-                let restore_defaults = |checked: bool| {
+                let restore_defaults = |app: &App, checked: bool| {
                     for (cid, dflt) in [
                         (ID_CB_PROTECT, 1), (ID_CB_TAMPER, 1), (ID_CB_DEBUG, 1),
                         (ID_CB_FUNCS, 1), (ID_CB_RES, 1), (ID_CB_ECODE, 1),
@@ -1225,12 +1635,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         (ID_CB_DVM, 0), (ID_CB_CONST, 0),
                         (ID_CB_MORD, 0), (ID_CB_PROXY, 0),
                     ] {
-                        CheckDlgButton(hwnd, cid, if checked { 1 } else { dflt });
+                        check_flag(app, cid, if checked { 1 } else { dflt });
                     }
                 };
                 match id {
                     ID_BTN_START => on_start(&mut *app),
                     ID_BTN_RESET => reset(&mut *app),
+                    ID_BTN_MORE => {
+                        toggle_popup(&mut *app);
+                    }
                     ID_CB_AVS => {
                         // checking --av-safe drops --max-protection; unchecking
                         // it restores the standalone default layer checks.
@@ -1238,9 +1651,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         if checked {
                             CheckDlgButton(hwnd, ID_CB_MAX, 0);
                         } else {
-                            restore_defaults(false);
+                            restore_defaults(&*app, false);
                         }
                         update_switch_state(&*app);
+                        refresh_more_label(&*app);
                     }
                     ID_CB_MAX => {
                         // checked -> tick exactly the layers --max-protection
@@ -1255,23 +1669,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         // on, the opt-in .NET transforms off). The old code
                         // cleared ALL boxes on uncheck, so a plain on->off
                         // toggle silently dropped the user to zero layers.
-                        restore_defaults(checked);
+                        restore_defaults(&*app, checked);
                         // While max governs the grid: clear the conflicting
                         // anti-decompile and reset the --no- opt-outs (max =
                         // "all layers on"). Combinable opt-in layers (stealth,
-                        // low-entropy, anti-dump, anti-vm, decoy-checks) are
-                        // LEFT as-is so the user can stack them on top of max.
+                        // weave, and the dropdown opt-ins) are LEFT as-is so
+                        // the user can stack them on top of max.
                         if checked {
                             for cid in [ID_CB_ADECOMP, ID_CB_NOVM, ID_CB_NOLAZY, ID_CB_NOAT] {
-                                CheckDlgButton(hwnd, cid, 0);
+                                check_flag(&*app, cid, 0);
                             }
                         }
-                        sync_max_checks(hwnd);
+                        sync_max_checks(&*app);
                         update_switch_state(&*app);
+                        refresh_more_label(&*app);
                     }
                     // mutual exclusion: a positive layer and its --no- opt-out
                     // are opposites - checking one unchecks the other so the
-                    // two can never be emitted together.
+                    // two can never be emitted together. The opt-out may live
+                    // in the dropdown popup (cross-window pair) - flag_checked /
+                    // check_flag route by id.
                     ID_CB_TAMPER | ID_CB_NOAT
                     | ID_CB_DNLZ | ID_CB_NOLAZY
                     | ID_CB_DVM | ID_CB_NOVM => {
@@ -1281,13 +1698,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                             ID_CB_DVM => ID_CB_NOVM, ID_CB_NOVM => ID_CB_DVM,
                             _ => 0,
                         };
-                        if opposite != 0 && IsDlgButtonChecked(hwnd, id) == 1 {
-                            CheckDlgButton(hwnd, opposite, 0);
+                        if opposite != 0 && flag_checked(&*app, id) {
+                            check_flag(&*app, opposite, 0);
                         }
                         // under max the disabled positive box mirrors its
                         // opt-out: checking --no-X unchecks X, unchecking
                         // --no-X checks it again
-                        sync_max_checks(hwnd);
+                        sync_max_checks(&*app);
+                        refresh_more_label(&*app);
+                    }
+                    // dropdown checkbox toggles: update the count label (the
+                    // popup wndproc forwards its WM_COMMAND here)
+                    _ if is_popup_flag(id) => {
+                        refresh_more_label(&*app);
                     }
                     _ => {}
                 }
@@ -1327,6 +1750,8 @@ fn on_create(hwnd: HWND) -> LRESULT {
             rect_right: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             running: false,
             dpi,
+            popup: std::ptr::null_mut(),
+            popup_open: false,
         });
         set_window_ptr(hwnd, Box::into_raw(app) as *mut core::ffi::c_void);
         let app = (get_window_ptr(hwnd) as *mut App).as_mut().unwrap();

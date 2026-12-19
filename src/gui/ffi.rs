@@ -22,7 +22,38 @@ pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_TABSTOP: u32 = 0x0001_0000;
 pub const WS_VSCROLL: u32 = 0x0020_0000;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_BORDER: u32 = 0x0080_0000;
 pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+
+pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_NOZORDER: u32 = 0x0004;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
+
+pub const WM_ACTIVATE: u32 = 0x0006;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_MOVE: u32 = 0x0003;
+pub const WM_VSCROLL: u32 = 0x0115;
+pub const WM_CTLCOLORSTATIC: u32 = 0x0138;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WA_INACTIVE: usize = 0;
+pub const VK_ESCAPE: usize = 0x1B;
+
+pub const SB_LINEUP: usize = 0;
+pub const SB_LINEDOWN: usize = 1;
+pub const SB_PAGEUP: usize = 2;
+pub const SB_PAGEDOWN: usize = 3;
+pub const SB_THUMBPOSITION: usize = 4;
+pub const SB_THUMBTRACK: usize = 5;
+pub const SB_TOP: usize = 6;
+pub const SB_BOTTOM: usize = 7;
+pub const SIF_RANGE: u32 = 0x1;
+pub const SIF_PAGE: u32 = 0x2;
+pub const SIF_POS: u32 = 0x4;
+pub const SW_SCROLLCHILDREN: u32 = 0x1;
+pub const SW_INVALIDATE: u32 = 0x2;
+pub const SW_ERASE: u32 = 0x4;
 
 pub const BS_AUTOCHECKBOX: u32 = 0x0000_0002;
 /// DWM window attributes (Windows 11 caption theming)
@@ -101,6 +132,18 @@ pub const GCW_ATOM: i32 = -32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct SCROLLINFO {
+    pub cbSize: u32,
+    pub fMask: u32,
+    pub nMin: i32,
+    pub nMax: i32,
+    pub nPage: u32,
+    pub nPos: i32,
+    pub nTrackPos: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct POINT {
     pub x: i32,
     pub y: i32,
@@ -228,6 +271,16 @@ extern "system" {
         lpParam: *mut core::ffi::c_void,
     ) -> HWND;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
+    pub fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, x: i32, y: i32, cx: i32, cy: i32, uFlags: u32) -> i32;
+    pub fn SetCapture(hWnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> i32;
+    pub fn GetParent(hWnd: HWND) -> HWND;
+    pub fn SetFocus(hWnd: HWND) -> HWND;
+    pub fn GetLastError() -> u32;
+    pub fn SetScrollInfo(hwnd: HWND, nBar: i32, lpsi: *const SCROLLINFO, redraw: i32) -> i32;
+    pub fn ScrollWindowEx(hwnd: HWND, dx: i32, dy: i32, prcScroll: *const RECT, prcClip: *const RECT,
+        hrgnUpdate: isize, prcUpdate: *mut RECT, flags: u32) -> i32;
+    pub fn ClientToScreen(hWnd: HWND, lpPoint: *mut POINT) -> i32;
     pub fn UpdateWindow(hWnd: HWND) -> i32;
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
     pub fn TranslateMessage(lpMsg: *const MSG) -> i32;

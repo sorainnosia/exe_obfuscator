@@ -175,7 +175,7 @@ pub fn run_progress(parent: HWND, jobs: &[Job]) -> i32 {
                 if code != 0 {
                     let tail = {
                         let l = log.lock().unwrap();
-                        let t: String = l.chars().rev().take(400).collect::<String>().chars().rev().collect();
+                        let t: String = l.chars().rev().take(900).collect::<String>().chars().rev().collect();
                         t
                     };
                     failed = Some((code, tail));
@@ -247,6 +247,9 @@ fn escape_ctrl(s: &str) -> String {
 
 /// Spawn one job, capturing output into `log` (kept for error reports).
 fn run_one(args: &[OsString], log: Arc<Mutex<String>>) -> i32 {
+    // diagnostic: record the exact child command line for support repros
+    let _ = std::fs::write(std::env::temp_dir().join("exe_obfuscator_gui_cmdline.txt"),
+        args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "));
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..])
         .stdout(Stdio::piped())

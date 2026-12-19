@@ -148,50 +148,68 @@ static uint8_t *load_payload(size_t *out_len, char *err, size_t errcap) {
         return NULL;
     }
     fl = pz1_logical_eof(data, fl); /* skip an appended Authenticode cert */
-    /* the signer pads to 8-byte alignment before the certificate: slide the
-     * logical EOF back over up to 7 padding bytes to land on the footer */
+    /* Legacy single-exe shape: [u64 payload_len]["PZ1S"]. The footer is
+     * located by a BACKWARD SCAN (up to 32 MiB) so data appended after
+     * packing - Authenticode alignment, version resources, obfuscator stub
+     * sections, overlay junk - no longer breaks extraction. A candidate is
+     * accepted only when the payload it implies starts with the PZ1R stream
+     * magic, so false hits are ~2^-32. */
     {
-        size_t probe;
-        for (probe = 0; probe <= 7 && probe + FOOTER_LEN <= fl; probe++) {
-            if (memcmp(data + fl - probe - 4, FOOTER_MAGIC, 4) == 0) { fl -= probe; break; }
+        size_t lo = fl > 32u * 1024 * 1024 ? fl - 32u * 1024 * 1024 : 0;
+        size_t p = fl;
+        int done = 0;
+        while (!done && p >= lo + 12) {
+            if (memcmp(data + p - 4, FOOTER_MAGIC, 4) != 0) { if (p == lo + 12) done = 1; p--; continue; }
+            {
+                uint64_t n = rd64(data + p - 12);
+                if (n >= 4 && n + 12 <= p - 4 + 4) {
+                    size_t start = p - 12 - (size_t)n;
+                    if (memcmp(data + start, PZ1R_MAGIC, 4) == 0) {
+                        uint8_t *out = (uint8_t *)malloc((size_t)n);
+                        if (!out) { free(data); return NULL; }
+                        memcpy(out, data + start, (size_t)n);
+                        free(data);
+                        *out_len = (size_t)n;
+                        return out;
+                    }
+                }
+            }
+            if (p == lo + 12) done = 1; else p--;
         }
     }
-    /* Legacy single-exe shape: [u64 payload_len]["PZ1S"] */
-    if (fl >= FOOTER_LEN && memcmp(data + fl - 4, FOOTER_MAGIC, 4) == 0) {
-        uint64_t n = rd64(data + fl - 12);
-        if (n + FOOTER_LEN <= fl) {
-            uint8_t *p = (uint8_t *)malloc((size_t)n);
-            if (!p) { free(data); return NULL; }
-            memcpy(p, data + fl - FOOTER_LEN - (size_t)n, (size_t)n);
-            free(data);
-            *out_len = (size_t)n;
-            return p;
-        }
-        snprintf(err, errcap, "corrupt PZ1S footer (payload length out of range)");
-        free(data);
-        return NULL;
-    }
-    /* Stealth single-exe shape: [u64 payload_len][u64 xor_key] at EOF, payload XOR-encrypted.
-     * No marker, so an Authenticode alignment pad is ambiguous: try each
-     * candidate offset; the PZ1R magic after decryption validates the hit. */
+    /* Stealth single-exe shape: [u64 payload_len][u64 xor_key] at EOF, payload
+     * XOR-encrypted. No marker: try each footer-candidate end position in the
+     * same backward window (any alignment - the builder pads 0..7); the PZ1R
+     * magic after XOR validates the hit (peek 4 bytes only). */
     {
-        size_t pad;
-        for (pad = 0; pad <= 7 && fl >= STEALTH_FOOTER_LEN + 4 + pad; pad++) {
-            size_t f2 = fl - pad;
-            uint64_t n = rd64(data + f2 - 16);
-            uint64_t key = rd64(data + f2 - 8);
-            if (n >= 4 && n + STEALTH_FOOTER_LEN <= f2) {
-                uint8_t *p = (uint8_t *)malloc((size_t)n);
-                if (!p) { free(data); return NULL; }
-                memcpy(p, data + f2 - STEALTH_FOOTER_LEN - (size_t)n, (size_t)n);
-                xor_crypt(p, (size_t)n, key);
-                if (memcmp(p, PZ1R_MAGIC, 4) == 0) {
+        size_t lo = fl > 32u * 1024 * 1024 ? fl - 32u * 1024 * 1024 : 0;
+        size_t p = fl;
+        while (p >= lo + 16) {
+            uint64_t n, key;
+            size_t start;
+            n = rd64(data + p - 16);
+            key = rd64(data + p - 8);
+            if (n < 4 || n + 16 > p) { if (p == lo + 16) break; p--; continue; }
+            start = p - 16 - (size_t)n;
+            {
+                const uint8_t *kb = (const uint8_t *)&key;
+                uint8_t m0 = (uint8_t)(data[start]     ^ kb[0]);
+                uint8_t m1 = (uint8_t)(data[start + 1] ^ kb[1]);
+                uint8_t m2 = (uint8_t)(data[start + 2] ^ kb[2]);
+                uint8_t m3 = (uint8_t)(data[start + 3] ^ kb[3]);
+                if (m0 == PZ1R_MAGIC[0] && m1 == PZ1R_MAGIC[1] &&
+                    m2 == PZ1R_MAGIC[2] && m3 == PZ1R_MAGIC[3]) {
+                    uint8_t *out = (uint8_t *)malloc((size_t)n);
+                    if (!out) { free(data); return NULL; }
+                    memcpy(out, data + start, (size_t)n);
+                    xor_crypt(out, (size_t)n, key);
                     free(data);
                     *out_len = (size_t)n;
-                    return p;
+                    return out;
                 }
-                free(p);
             }
+            if (p == lo + 16) break;
+            p--;
         }
     }
     /* Two-file shape: payload sits next to this exe as "<own name minus .loader.exe>". */
@@ -683,6 +701,18 @@ static int pe_is_managed(const Pz1PeInfo *info) {
     return info->data_dir[14][0] != 0 && info->data_dir[14][1] != 0;
 }
 
+/* An obfuscated-native payload carries the exe_obfuscator footer ("EXEOBFv1"
+ * at payload tail minus 16..8) - appended only when self-check layers
+ * (anti-tamper self-hash, anti-debug, string/function encryption stubs) were
+ * installed. Those verify the on-disk FILE and/or rely on full OS-loader
+ * TLS/bootstrap semantics; a manually mapped image fails both (observed:
+ * int3 at OEP / hash mismatch). Run the payload from a temp file as a real
+ * process instead - same treatment as managed payloads. */
+static int pe_has_obf_footer(const uint8_t *pe, size_t pe_len) {
+    static const char magic[8] = { 'E', 'X', 'E', 'O', 'B', 'F', 'v', '1' };
+    return pe_len >= 16 && memcmp(pe + pe_len - 16, magic, 8) == 0;
+}
+
 static uint32_t run_managed_temp(const uint8_t *pe, size_t pe_len, char *err, size_t errcap) {
     wchar_t tmpdir[MAX_PATH], tmp[MAX_PATH];
     if (!GetTempPathW(MAX_PATH, tmpdir)) { snprintf(err, errcap, "GetTempPath failed"); return 1; }
@@ -777,6 +807,11 @@ int main(void) {
 
     if (pe_is_managed(&info)) {
         logmsg("managed (.NET) payload - running via temp extraction");
+        code = run_managed_temp(pe, pe_len, err, sizeof(err));
+        goto done;
+    }
+    if (pe_has_obf_footer(pe, pe_len)) {
+        logmsg("obfuscated-native payload (self-check protections) - running via temp extraction");
         code = run_managed_temp(pe, pe_len, err, sizeof(err));
         goto done;
     }

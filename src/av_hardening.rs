@@ -31,9 +31,16 @@ fn pe_offset(data: &[u8]) -> Result<usize> {
 
 fn optional_header_offset(data: &[u8]) -> Result<usize> {
     let pe = pe_offset(data)?;
+    // bounds-checked: truncated files (fuzz-found) claim headers they don't contain
+    if pe + 24 > data.len() {
+        anyhow::bail!("truncated PE (COFF header outside file)");
+    }
     let optsz = u16::from_le_bytes([data[pe + 20], data[pe + 21]]) as usize;
     if optsz == 0 {
         anyhow::bail!("PE has no optional header");
+    }
+    if pe + 24 + 2 > data.len() {
+        anyhow::bail!("truncated PE (optional header outside file)");
     }
     Ok(pe + 24)
 }

@@ -1844,8 +1844,13 @@ fn collect_reloc_skip_ranges(pe: &PEFile) -> Vec<(u32, u32)> {
     if reloc_rva == 0 || reloc_size == 0 { return ranges }
     let Some(mut off) = rva_to_file_offset(pe, reloc_rva) else { return ranges };
     let end = off + reloc_size as usize;
-    let mut guard = 0;
-    while off + 8 <= data.len() && off + 8 <= end && guard < 4096 {
+    // generous block bound: truncating the walk would drop relocation skips
+    // from the anti-tamper hash exclusion and every unskipped loader-patched
+    // page would fail the runtime self-check (a 44 MB binary already has
+    // ~750 blocks; the old 4096 cap was a latent crash for big images)
+    let max_blocks = reloc_size / 8 + 16;
+    let mut guard = 0usize;
+    while off + 8 <= data.len() && off + 8 <= end && guard < max_blocks as usize {
         guard += 1;
         let page_rva = le_u32(data, off);
         let block_size = le_u32(data, off + 4) as usize;
@@ -2237,7 +2242,7 @@ fn build_anti_tamper_stub(ranges: &[(u32, u32)], expected: u64, original_entry_r
 /// Re-parse the section table from the image bytes and replace `pe.sections`.
 /// Every injector write invalidates the parsed list; callers that run after
 /// another transform added sections MUST resync before using section info.
-fn resync_sections(pe: &mut PEFile) {
+pub fn resync_sections(pe: &mut PEFile) {
     use crate::advanced_obfuscator::SectionInfo;
     let coff = pe.pe_header_offset + 4;
     if coff + 20 > pe.data.len() { return }

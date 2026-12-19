@@ -326,6 +326,15 @@ impl Tables {
             }
         }
 
+        // sanity: absurd row counts (corrupt #~ header) would send EVERY
+        // caller into billion-iteration loops that read as hangs (fuzz-found)
+        let absurd = rows.iter().enumerate().any(|(id, &c)| {
+            valid & (1u64 << id) != 0 && c > 16_000_000
+        });
+        if absurd {
+            anyhow::bail!(".NET metadata: absurd row count (corrupt #~ header)");
+        }
+
         let mut t = Tables {
             layout: HeapLayout {
                 strings_is_u32: heap_sizes & 0x01 != 0,
@@ -780,7 +789,7 @@ pub fn decode_reversible_name(name: &str, pw: &str) -> String {
     reversible_transform(name, pw, true)
 }
 
-fn random_ident_string(len: usize) -> String {
+pub(crate) fn random_ident_string(len: usize) -> String {
     String::from_utf8(random_ident(len)).unwrap_or_else(|_| "x".repeat(len))
 }
 
@@ -799,6 +808,10 @@ fn renameable(name: &str) -> bool {
 }
 
 pub(crate) fn heap_string(data: &[u8], abs: usize) -> String {
+    // malformed images can carry string-heap indexes past EOF - every caller
+    // prefers an empty name to a panic (fuzz-found: corrupt inputs crashed
+    // the whole run from here)
+    if abs >= data.len() { return String::new() }
     let end = data[abs..]
         .iter()
         .position(|&b| b == 0)
@@ -8448,6 +8461,63 @@ pub fn virtualize_methods(pe: &mut PEFile, include_entry: bool, entry_only: bool
     Ok(n_vm)
 }
 
+/// Critical-analyzer registry (BitMono critical-analyzer parity): the single
+/// ordered pipeline of keep-name analyzers consulted BEFORE any renaming or
+/// metadata rewrite. Each analyzer models one runtime name-lookup channel;
+/// a name reachable through ANY channel keeps its identifier. Consolidated
+/// here so future protections reuse the same vetoes instead of growing
+/// per-pass ad-hoc keep lists (the pre-registry state this refactor replaces).
+/// Union-only (a HashSet), so analyzer order does not affect the result.
+pub(crate) fn collect_keep_names(
+    images: &[AssemblyImage],
+    extra_keep: &[String],
+    rules: &[crate::rules::Rule],
+) -> std::collections::HashSet<String> {
+    let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for img in images.iter() {
+        // 1. user strings: frameworks resolve member names from #US literals
+        //    at runtime (InvokeMember, WPF/WinForms binding).
+        if let Some((base, size)) = img.streams.us {
+            let all = us_heap_strings(&img.pe.data, base, size);
+            if std::env::var_os("EXEOBF_DEBUG").is_some() {
+                eprintln!("[dbg] img#{} #US parsed {} strings, has SendMessage={}", keep.len(), all.len(),
+                    all.iter().any(|t| t == "SendMessage"));
+            }
+            for t in all {
+                keep.insert(t);
+            }
+        }
+        // 2. .rsrc literals - except WPF BAML identifiers, which rename along
+        //    with the metadata (their payloads are rewritten via the map).
+        let baml_idents = baml_identifier_set(&img.pe);
+        for t in rsrc_identifiers(&img.pe) {
+            if !baml_idents.contains(&t) {
+                keep.insert(t);
+            }
+        }
+        // 3. names referenced from inside CustomAttribute value blobs.
+        for t in ca_blob_keep_names(img) {
+            keep.insert(t);
+        }
+        // 4. [Obfuscation]/[Obfuscate] directives: decorated elements keep.
+        for t in attribute_keep_names(img) {
+            keep.insert(t);
+        }
+        // 5. strategy rules: literals named by a matching rule keep their
+        //    members; rule-matched classes keep via rule_kept_types.
+        for t in crate::rules::keep_strings(&crate::rules::rules_for_lib(rules, "dotnet", &img.asm_name)) {
+            keep.insert(t);
+        }
+    }
+    // 6. caller-supplied names: folder-level config/data files bind members by
+    //    name at runtime (appsettings.json <-> Options binding, .config, XML
+    //    serialization).
+    for t in extra_keep {
+        keep.insert(t.clone());
+    }
+    keep
+}
+
 pub fn rename_consistent(images: &mut [AssemblyImage], rename_params: bool, extra_keep: &[String], rules: &[crate::rules::Rule]) -> (Vec<RenameStats>, Vec<RenameMap>) {
     let n = images.len();
     let mut stats = vec![RenameStats::default(); n];
@@ -8579,47 +8649,7 @@ pub fn rename_consistent(images: &mut [AssemblyImage], rename_params: bool, extr
     // frameworks at runtime (WPF event hookups / x:Type / WinForms data
     // binding, serializers). Renaming such a member silently breaks that
     // wiring, so those candidates are kept.
-    let mut keep_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for img in images.iter() {
-        if let Some((base, size)) = img.streams.us {
-            let all = us_heap_strings(&img.pe.data, base, size);
-            if std::env::var_os("EXEOBF_DEBUG").is_some() {
-                eprintln!("[dbg] img#{} #US parsed {} strings, has SendMessage={}", keep_names.len(), all.len(),
-                    all.iter().any(|t| t == "SendMessage"));
-            }
-            for t in all {
-                keep_names.insert(t);
-            }
-        }
-        let baml_idents = baml_identifier_set(&img.pe);
-        for t in rsrc_identifiers(&img.pe) {
-            // WPF BAML references rename along with the metadata (the BAML
-            // payloads are rewritten via the rename map after renaming), so
-            // they must NOT force a keep the way other .rsrc literals do.
-            if !baml_idents.contains(&t) {
-                keep_names.insert(t);
-            }
-        }
-        // names referenced from inside attribute value blobs
-        for t in ca_blob_keep_names(img) {
-            keep_names.insert(t);
-        }
-        // [Obfuscation]/[Obfuscate] directives: decorated elements keep names
-        for t in attribute_keep_names(img) {
-            keep_names.insert(t);
-        }
-        // Standard strategy rules: literals named by a matching rule keep
-        // their members; rule-matched classes keep names via rule_kept_types.
-        for t in crate::rules::keep_strings(&crate::rules::rules_for_lib(rules, "dotnet", &img.asm_name)) {
-            keep_names.insert(t);
-        }
-    }
-    // Folder-level config/data files bind members by name at runtime
-    // (appsettings.json <-> Options binding, .config, XML serialization):
-    // any identifier supplied by the caller keeps its name.
-    for t in extra_keep {
-        keep_names.insert(t.clone());
-    }
+    let keep_names = collect_keep_names(images, extra_keep, rules);
 
     // Standard strategy rules: member-name globs (union across images) keep
     // matching members from renaming.
@@ -9404,9 +9434,18 @@ pub fn rename_consistent(images: &mut [AssemblyImage], rename_params: bool, extr
             let Some(&(s, e)) = spans[d.img].get(&d.entry) else { continue };
             let gk = (d.img, s);
             let gi = *group_keys.entry(gk).or_insert_with(|| {
-                group_bad.push(false);
+                // corrupt metadata can produce span offsets past EOF - mark
+                // the group bad instead of slicing out of bounds (fuzz-found)
+                let img_data_len = images[d.img].pe.data.len();
+                let sb = images[d.img].sbase();
+                let sane = e >= s && sb + e <= img_data_len;
+                let orig = if sane {
+                    images[d.img].pe.data[sb + s..sb + e].to_vec()
+                } else {
+                    Vec::new()
+                };
+                group_bad.push(!sane);
                 group_rows.push(HashSet::new());
-                let orig = images[d.img].pe.data[images[d.img].sbase() + s..images[d.img].sbase() + e].to_vec();
                 group_modified.push(vec![false; e - s]);
                 group_final.push(orig.clone());
                 group_orig.push(orig);
@@ -9416,7 +9455,7 @@ pub fn rename_consistent(images: &mut [AssemblyImage], rename_params: bool, extr
             let rel = d.entry - s;
             let nb = d.new.as_bytes();
             let ob = d.old.as_bytes();
-            if &group_orig[gi][rel..rel + ob.len()] != ob {
+            if rel + ob.len() > group_orig[gi].len() || &group_orig[gi][rel..rel + ob.len()] != ob {
                 group_bad[gi] = true;
                 continue;
             }
@@ -18640,6 +18679,8 @@ pub struct IlObfStats {
     pub junk: usize,      // junk blocks inserted
     pub flattened: usize, // bodies rewritten as a state-machine dispatch
     pub mutated: usize,   // add/sub replaced by equivalent two-op forms
+    pub nops: usize,      // BillionNops-parity junk instructions emitted (junk_scale > 1)
+    pub poisoned: usize,  // BitMethodDotnet-parity invalid-opcode runs injected
 }
 
 /// One decoded IL instruction. `map_key` is the original code offset this
@@ -18648,38 +18689,38 @@ pub struct IlObfStats {
 /// absolute ORIGINAL code offsets (branch displacements are resolved at
 /// decode time so transforms can move instructions freely).
 #[derive(Clone)]
-struct RIns {
-    len: usize,
-    op: u8,
-    bytes: Vec<u8>,
-    br_target: i64,
-    sw: Vec<i64>,
-    map_key: Option<usize>,
+pub(crate) struct RIns {
+    pub(crate) len: usize,
+    pub(crate) op: u8,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) br_target: i64,
+    pub(crate) sw: Vec<i64>,
+    pub(crate) map_key: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
-struct IlEhClause {
-    flags: u32,
-    try_off: u32,
-    try_len: u32,
-    h_off: u32,
-    h_len: u32,
-    extra: u32,
+pub(crate) struct IlEhClause {
+    pub(crate) flags: u32,
+    pub(crate) try_off: u32,
+    pub(crate) try_len: u32,
+    pub(crate) h_off: u32,
+    pub(crate) h_len: u32,
+    pub(crate) extra: u32,
 }
 
-struct IlBody {
-    init_locals: bool,
-    maxstack: u16,
-    localsig: u32,
-    ins: Vec<RIns>,
-    eh: Vec<Vec<IlEhClause>>,
+pub(crate) struct IlBody {
+    pub(crate) init_locals: bool,
+    pub(crate) maxstack: u16,
+    pub(crate) localsig: u32,
+    pub(crate) ins: Vec<RIns>,
+    pub(crate) eh: Vec<Vec<IlEhClause>>,
 }
 
 fn il_is_short_br(op: u8) -> bool { (0x2B..=0x37).contains(&op) || op == 0xDE }
 fn il_is_long_br(op: u8) -> bool { (0x38..=0x44).contains(&op) || op == 0xDD }
 fn il_short_to_long(op: u8) -> u8 { if op == 0xDE { 0xDD } else { op + 0x0D } }
 
-fn il_is_terminal(r: &RIns) -> bool {
+pub(crate) fn il_is_terminal(r: &RIns) -> bool {
     r.op == 0x2A || r.op == 0x7A || r.op == 0xDC || (r.op == 0xFE && r.bytes.get(1) == Some(&0x1A))
 }
 
@@ -18689,13 +18730,13 @@ fn il_is_terminal(r: &RIns) -> bool {
 /// prefix and its operand produces an invalid program (observed:
 /// InvalidProgramException at JIT when a junk block landed between
 /// `constrained.` and its `callvirt` in a tiny struct-lambda).
-fn il_is_prefix(r: &RIns) -> bool {
+pub(crate) fn il_is_prefix(r: &RIns) -> bool {
     r.op == 0xFE && matches!(r.bytes.get(1), Some(0x0E | 0x12 | 0x13 | 0x14 | 0x16))
 }
 
 /// Decode one method body (tiny or fat) into instructions + EH sections.
 /// Returns None for undecodable/unsupported bodies — the caller skips them.
-fn il_decode_body(data: &[u8], file_off: usize) -> Option<IlBody> {
+pub(crate) fn il_decode_body(data: &[u8], file_off: usize) -> Option<IlBody> {
     let b0 = *data.get(file_off)?;
     let (init_locals, maxstack, localsig, more_sects);
     if b0 & 0x3 == 0x2 {
@@ -18815,7 +18856,7 @@ fn il_decode_body(data: &[u8], file_off: usize) -> Option<IlBody> {
 /// Re-encode a (possibly transformed) instruction stream: rebuild the
 /// position map, widen short branches whose displacement no longer fits,
 /// re-emit all operands. Mirrors `build_code` in `encrypt_user_strings`.
-fn il_encode(ins: &[RIns], widen: &HashSet<usize>) -> Option<(Vec<u8>, HashMap<usize, usize>, HashSet<usize>)> {
+pub(crate) fn il_encode(ins: &[RIns], widen: &HashSet<usize>) -> Option<(Vec<u8>, HashMap<usize, usize>, HashSet<usize>)> {
     let dbg = std::env::var_os("EXEOBF_DEBUG").is_some();
     let widened = |r: &RIns| r.map_key.map(|k| widen.contains(&k)).unwrap_or(false);
     let mut sizes: Vec<usize> = Vec::with_capacity(ins.len());
@@ -18893,11 +18934,15 @@ fn il_transform(
     cflow: bool,
     consts: bool,
     junk_on: bool,
+    junk_scale: u32,
+    poison: bool,
     int_slots: &[bool],
     rng: &mut impl Rng,
-) -> (Vec<RIns>, usize, usize, usize, usize) {
+) -> (Vec<RIns>, usize, usize, usize, usize, usize, usize) {
     let ins = &body.ins;
     let eh_free = body.eh.is_empty();
+    let mut n_nops = 0usize;
+    let mut n_poison = 0usize;
 
     // incoming branch-target counts (over ORIGINAL offsets)
     let mut targets: HashMap<i64, u32> = HashMap::new();
@@ -18954,7 +18999,7 @@ fn il_transform(
             && n_junk < 16
             && rng.gen_bool(0.08)
         {
-            let k = rng.gen_range(1..=6usize); // junk bytes skipped by the branch
+            let k = rng.gen_range(1..=6usize) * junk_scale.max(1) as usize; // junk nops (executed; scaling is BillionNops-parity volume)
             // ConfuserEx ExpressionPredicate parity: when the body has a
             // 32-bit int local, guard the dead branch with the opaque
             // identity (v*v + v) & 1 == 0 for ANY int v - data-dependent-
@@ -18994,6 +19039,7 @@ fn il_transform(
             out.push(RIns { len: 1, op: 0x00, bytes: vec![0x00], br_target: -1, sw: Vec::new(), map_key: Some(jk) });
             for _ in 1..k { out.push(synth(1, 0x00, vec![0x00], -1, None)); } // remaining nops
             n_junk += 1;
+            n_nops += k;
         }
 
         // integer constant encoding
@@ -19216,17 +19262,53 @@ fn il_transform(
 
         // unreachable junk after terminal instructions
         if junk_on && eh_free && i + 1 < ins.len() && il_is_terminal(r) && rng.gen_bool(0.5) {
-            let k = rng.gen_range(2..=5usize);
+            // junk_scale == 1 reproduces the historic behavior exactly (same
+            // RNG draw sequence); > 1 multiplies the block count (BillionNops
+            // parity: volume is the point).
+            let k = rng.gen_range(2..=5usize) * junk_scale.max(1) as usize;
+            if std::env::var_os("EXEOBF_DEBUG").is_some() {
+                eprintln!("[dbg] junk block: k={k} scale={junk_scale}");
+            }
             for _ in 0..k { out.push(synth(1, 0x00, vec![0x00], -1, None)); }
             if rng.gen_bool(0.3) {
                 out.push(ldc(rng.gen(), None));
                 out.push(synth(1, 0x26, vec![0x26], -1, None)); // pop
             }
             n_junk += 1;
+            n_nops += k;
+            // BitMethodDotnet parity: junk that DECODES as valid IL (the JIT
+            // linearly scans dead code for block boundaries, so an UNKNOWN
+            // opcode like 0xFC throws InvalidProgramException - verified
+            // empirically) but carries operands that decompilers cannot
+            // resolve (out-of-range metadata tokens): ILSpy/dnSpy abort the
+            // whole method decompile on the resolution failure. The JIT never
+            // resolves tokens in unreachable code (standard protector
+            // technique). Opt-in via --dotnet-poison.
+            if poison && rng.gen_bool(0.4) {
+                let n = rng.gen_range(1..=8usize);
+                for _ in 0..n {
+                    let b: u8 = rng.gen_range(0..10);
+                    let bytes = match b {
+                        0 => vec![0x20, 0, 0, 0, 0],                       // ldc.i4 (nonsense imm)
+                        1 => { let mut v = vec![0x21]; v.extend_from_slice(&rng.gen::<i64>().to_le_bytes()); v }
+                        2 => { let mut v = vec![0xFE, 0x09]; v.extend_from_slice(&rng.gen::<u16>().to_le_bytes()); v } // ldarg (bad index)
+                        3 => vec![0x11, rng.gen()],                         // ldloc.s (bad index)
+                        4 => vec![0x72, 0xFF, 0xFF, 0xFF, 0x70],           // ldstr (unresolvable #US rid)
+                        5 => vec![0x28, 0x00, 0xFF, 0xFF, 0x0A],           // call (unresolvable MemberRef)
+                        6 => vec![0xD0, 0x00, 0x00, 0x00, 0x06],           // ldtoken (rid 0 MethodDef)
+                        7 => vec![0x26],                                    // pop
+                        8 => vec![0x25],                                    // dup
+                        _ => { let mut v = vec![0x20]; v.extend_from_slice(&rng.gen::<i32>().to_le_bytes()); v }
+                    };
+                    let op = bytes[0];
+                    out.push(RIns { len: bytes.len(), op, bytes, br_target: -1, sw: Vec::new(), map_key: None });
+                }
+                n_poison += 1;
+            }
         }
     }
 
-    (out, n_inv, n_const, n_junk, n_mut)
+    (out, n_inv, n_const, n_junk, n_mut, n_nops, n_poison)
 }
 
 // ---------------------------------------------------------------------------
@@ -19239,7 +19321,7 @@ fn il_transform(
 /// the handled ones) - a body containing any such instruction is not
 /// flattened. Branch/terminator opcodes are classified by the planner before
 /// this is consulted.
-fn il_stack_delta(r: &RIns) -> Option<i32> {
+pub(crate) fn il_stack_delta(r: &RIns) -> Option<i32> {
     let op = r.op;
     let d = match op {
         0x00 | 0x01 => 0,             // nop, break
@@ -19643,6 +19725,7 @@ fn il_plan_flatten(ins: &[RIns]) -> Option<Vec<RIns>> {
 pub type IlDebugMap = (u32, HashMap<u32, u32>);
 
 pub fn obfuscate_il(pe: &mut PEFile, cflow: bool, consts: bool, junk_on: bool, flatten: bool,
+                    junk_scale: u32, poison: bool,
                     mut dbg_maps: Option<&mut Vec<IlDebugMap>>) -> Result<IlObfStats> {
     macro_rules! bail_warn {
         ($($arg:tt)*) => {{
@@ -19878,7 +19961,8 @@ pub fn obfuscate_il(pe: &mut PEFile, cflow: bool, consts: bool, junk_on: bool, f
         let heavy_eh: usize = w.body.eh.iter().map(|s| s.len()).sum();
         let heavy_eh = heavy_eh >= 16;
         let (cflow_l, consts_l, junk_l) = if heavy_eh { (false, false, false) } else { (cflow, consts, junk_on) };
-        let (out, n_inv, n_const, n_junk, n_mut) = il_transform(&w.body, cflow_l, consts_l, junk_l, &int_slots, &mut rng);
+        let (out, n_inv, n_const, n_junk, n_mut, n_nops, n_poison) =
+            il_transform(&w.body, cflow_l, consts_l, junk_l, junk_scale, poison, &int_slots, &mut rng);
         let mut new_ins = out;
         let mut was_flattened = false;
         if flatten && w.body.eh.is_empty() {
@@ -19912,13 +19996,15 @@ pub fn obfuscate_il(pe: &mut PEFile, cflow: bool, consts: bool, junk_on: bool, f
                 w.row, w.body.ins.len(), n_inv, n_const, n_junk, was_flattened,
                 crate::obf_rng::draw_count());
         }
-        if n_inv + n_const + n_junk + n_mut == 0 && !was_flattened { continue }
+        if n_inv + n_const + n_junk + n_mut + n_nops + n_poison == 0 && !was_flattened { continue }
         w.new_ins = Some(new_ins);
         stats.rewritten += 1;
         stats.inverted += n_inv;
         stats.mutated += n_mut;
         stats.consts += n_const;
         stats.junk += n_junk;
+        stats.nops += n_nops;
+        stats.poisoned += n_poison;
     }
 
     // ---- encode, widen, rebuild EH, assemble fat bodies ----
@@ -20056,7 +20142,7 @@ pub fn obfuscate_il(pe: &mut PEFile, cflow: bool, consts: bool, junk_on: bool, f
         // nothing applied to any body: drop the (freshly created or reused-
         // but-still-empty) carrier so no zero-size section ships
         remove_empty_tail_carrier(pe);
-        return Ok(IlObfStats { rewritten: 0, inverted: 0, consts: 0, junk: 0, flattened: 0, mutated: 0 });
+        return Ok(IlObfStats { rewritten: 0, inverted: 0, consts: 0, junk: 0, flattened: 0, mutated: 0, nops: 0, poisoned: 0 });
     }
 
     let file_align = rd(opt + 36).max(0x200) as usize;
@@ -20343,7 +20429,7 @@ pub fn inject_ref_proxies(pe: &mut PEFile, max_proxies: usize, skip_rvas: &[(u32
     if object_typeref == 0 {
         let mut mscorlib_ar = 0u32;
         for ar in 1..=tables.rows[0x23] as u32 {
-            let n = heap_string_at(tables.int_at(&pe.data, 0x23, ar - 1, 0).unwrap_or(0) as usize);
+            let n = heap_string_at(tables.int_at(&pe.data, 0x23, ar - 1, 6).unwrap_or(0) as usize);
             if n == "mscorlib" || n == "System.Runtime" || n == "System.Private.CoreLib" || n == "netstandard" {
                 mscorlib_ar = ar;
                 break;
@@ -24225,7 +24311,7 @@ pub fn derive_name_key(name: &str) -> (u32, u32, u32) {
 /// when the real depth exceeds the declared maxstack (observed on
 /// ComSvcConfig/WsatConfig/RegSvcs under --dotnet-lazy-decrypt).
 /// Unknown opcodes count as push-1 (over-declaring is harmless).
-fn il_maxstack(code: &[u8]) -> u32 {
+pub(crate) fn il_maxstack(code: &[u8]) -> u32 {
     fn fx(op: u8, sub: u8) -> (i32, i32) {
         match op {
             0x00 => (0,0), // nop
@@ -26823,12 +26909,19 @@ pub fn obf_carrier(pe: &mut PEFile, need: usize) -> Option<(usize, u32, usize)> 
     if std::env::var_os("EXEOBF_ILSTOP").map(|v| v == "carrier0").unwrap_or(false) { return None }
     let opt = pe.pe_header_offset + 24;
     if opt + 40 > pe.data.len() { return None }
-    let file_align = u32::from_le_bytes(pe.data[opt + 36..opt + 40].try_into().unwrap()).max(0x200) as u64;
-    let sec_align = u32::from_le_bytes(pe.data[opt + 32..opt + 36].try_into().unwrap()).max(0x1000) as u64;
+    // clamp the alignments: the PE spec caps FileAlignment at 64 KiB and
+    // SectionAlignment well below these bounds; corrupt values made the
+    // growth splice below allocate gigabytes (fuzz-found hang)
+    let file_align = u32::from_le_bytes(pe.data[opt + 36..opt + 40].try_into().unwrap())
+        .clamp(0x200, 0x10000) as u64;
+    let sec_align = u32::from_le_bytes(pe.data[opt + 32..opt + 36].try_into().unwrap())
+        .clamp(0x1000, 0x100000) as u64;
     if let Some(i) = pe.sections.iter().position(|s| s.name.trim_end_matches('\0') == ".obf") {
         let s = &pe.sections[i];
         let base_rva = s.virtual_address + s.raw_size;
         let raw_off = (s.raw_address + s.raw_size) as usize;
+        // a corrupt raw pointer would make the resize allocate gigabytes
+        if pe.data.len() < raw_off && raw_off - pe.data.len() > (1 << 20) + need { return None }
         if pe.data.len() < raw_off { pe.data.resize(raw_off, 0) }
         Some((i, base_rva, raw_off))
     } else {
@@ -27467,7 +27560,19 @@ pub fn validate_output(path: &std::path::Path, decode_bodies: bool) -> Result<()
             if rva == 0 { continue }
             let nm = heap_string(&pe.data, streams.strings.0 + tables.int_at(&pe.data, 0x06, row - 1, 3).unwrap_or(0) as usize);
             let Some(off) = rva_to_file_offset(&pe, rva) else { bad += 1; eprintln!("  [validate] md{row} ({nm}): rva {rva:#x} unmappable"); continue };
-            if il_decode_body(&pe.data, off).is_none() { bad += 1; eprintln!("  [validate] md{row} ({nm}): rva {rva:#x} off {off:#x} failed to decode"); }
+            if il_decode_body(&pe.data, off).is_none() {
+                // --dotnet-poison intentionally plants undefined 0xFC opcodes in
+                // unreachable code; our decoder (like the ECMA table) rejects the
+                // byte, while the CLR skips those blocks. Tolerate a decode
+                // failure only when the body actually contains a poison byte.
+                let poisoned = method_body_code_range(&pe.data, off)
+                    .map(|(cs, cl)| pe.data[cs..cs + cl].contains(&0xFC))
+                    .unwrap_or(false);
+                if !poisoned {
+                    bad += 1;
+                    eprintln!("  [validate] md{row} ({nm}): rva {rva:#x} off {off:#x} failed to decode");
+                }
+            }
         }
         anyhow::ensure!(bad == 0, "{bad} method bodies failed to decode after write");
     }

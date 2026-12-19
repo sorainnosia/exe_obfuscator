@@ -84,6 +84,9 @@ mod res_clone;  // resource transplant (icon, version, manifest) for the loader 
 mod av_hardening;  // cert strip + checksum fix (anti-"corrupted file" hardening)
 mod version_info;  // embed VS_VERSION_INFO + manifest into the finished output (post-processing)
 mod dotnet;  // .NET assembly detection + metadata-level obfuscation (identifier renaming)
+mod bitmono; // BitMono-parity protections: CallToCalli, ObjectReturnType, BillionNops/poison junk,
+mod native_bitmono; // native-PE counterparts: call indirection (E8->trampoline), padding desync
+             // SuppressIldasm + anti-de4dot decoys, #US heap wipe, PE header quirk + overlay junk
 mod baml;
 mod deflate;    // raw-DEFLATE encoder (RFC1951) for compressed embedded dependencies    // WPF BAML parse + same-size identifier rewriting (ConfuserEx renamer parity)
 mod native_shield;
@@ -371,6 +374,85 @@ struct Args {
     /// proxy. OFF by default; enable with --dotnet-ref-proxy.
     #[arg(long, default_value_t = false)]
     dotnet_ref_proxy: bool,
+
+    /// .NET: CallToCalli (BitMono parity). Selected STATIC call targets are
+    /// resolved once to function pointers in a synthesized type's .cctor
+    /// (ldtoken + RuntimeMethodHandle::GetFunctionPointer); call sites become
+    /// ldsfld + calli, so ILSpy/dnSpy lose the entire static call graph.
+    /// OFF by default; enable with --dotnet-calli.
+    #[arg(long, default_value_t = false)]
+    dotnet_calli: bool,
+
+    /// .NET: ObjectReturnType (BitMono parity). Selected static methods are
+    /// re-signed to return System.Object; every call site gains a castclass
+    /// back to the real type (semantics unchanged, decompiled APIs useless).
+    /// OFF by default; enable with --dotnet-object-return.
+    #[arg(long, default_value_t = false)]
+    dotnet_object_return: bool,
+
+    /// .NET: append SuppressIldasmAttribute to the assembly plus decoy
+    /// protector TypeRefs (anti-de4dot bait). OFF by default.
+    #[arg(long, default_value_t = false)]
+    dotnet_anti_tooling: bool,
+
+    /// .NET: AntiDebugBreakpoints (BitMono parity). Eligible method bodies get
+    /// a DateTime.UtcNow timing trap: pausing the debugger inside the method
+    /// for > 5 seconds trips DivideByZeroException on resume. Methods with
+    /// EH, accessors, ctors, and Thread.Sleep/Task.Delay callers are skipped.
+    /// OFF by default.
+    #[arg(long, default_value_t = false)]
+    dotnet_anti_breakpoints: bool,
+
+    /// .NET: AntiDnSpyAnalyzer (BitMono parity). Flips the <Module> type to
+    /// ExplicitLayout so dnSpy's analyzers crash; the CLR loads it fine
+    /// (verified on .NET Framework; BitMono marks it Mono-only). OFF by default.
+    #[arg(long, default_value_t = false)]
+    dotnet_antidnspy: bool,
+
+    /// .NET: LocalVariableEncoding (BitMono parity). Integer local slots
+    /// (i1/u1/char/i2/u2/i4/u4/i8/u8) are stored encoded: every stloc gains
+    /// xor/mul/add before the store, every ldloc is followed by the inverse,
+    /// and slots are initialized with encode(0) at method entry. Decompilers
+    /// see garbage arithmetic around every local access. Slots whose address
+    /// is taken are skipped. OFF by default.
+    #[arg(long, default_value_t = false)]
+    dotnet_locals_encode: bool,
+
+    /// .NET: BillionNops-parity junk multiplier for the unreachable junk
+    /// blocks (1 = historic behavior). Values > 1 multiply the NOP/ldc/pop
+    /// blocks emitted after terminal instructions. Use 100+ for real volume.
+    #[arg(long, default_value_t = 1)]
+    dotnet_junk_scale: u32,
+
+    /// .NET: BitMethodDotnet-parity decompiler poison. Emits runs of valid
+    /// but unresolvable instructions (out-of-range metadata tokens) in
+    /// unreachable code: the JIT skips them, ILSpy/dnSpy abort the method
+    /// decompile resolving the tokens. OFF by default; enable with
+    /// --dotnet-poison.
+    #[arg(long, default_value_t = false)]
+    dotnet_poison: bool,
+
+    /// PE: BitDecompiler parity - append N KiB of RNG junk after the last
+    /// section (the PE overlay), breaking naive parsers and hash tooling.
+    /// Incompatible with --sign-pfx. 0 (default) disables.
+    #[arg(long, default_value_t = 0)]
+    overlay_junk_kb: usize,
+
+    /// NATIVE (x86/x64 exe+dll): CallToCalli analog. Direct `call rel32`
+    /// sites whose target is a validated function prologue are rewritten as
+    /// jmp-to-trampoline: the stub loads the target from a delta-encoded
+    /// slot (position-independent, ASLR/reloc-free) and call's a register.
+    /// Static disassembly loses every converted call edge. Managed images
+    /// use --dotnet-calli instead. OFF by default.
+    #[arg(long, default_value_t = false)]
+    native_calli: bool,
+
+    /// NATIVE: anti-disassembly padding desync (BillionNops analog). Interior
+    /// bytes of alignment padding runs (0xCC/0x90) in executable sections are
+    /// replaced with random bytes so linear disassemblers desynchronize.
+    /// Padding is never executed. OFF by default.
+    #[arg(long, default_value_t = false)]
+    native_junk: bool,
 
     /// ADVANCED: Encrypt code sections with runtime decryption
     /// Encrypts safe code regions (padding/data areas) and decrypts them at runtime
@@ -3888,24 +3970,17 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
     // pipeline entirely (same contract as wasm_obfuscator's -c).
     if args.compress {
         // An exe_obfuscator-marked input carries self-check protections
-        // (anti-tamper self-hash / anti-debug) that fire inside the manual-
-        // mapping loader (the .NET wrapper hashes its own FILE - the
-        // compressed payload - and mismatches; the native stub int3's) -
-        // observed: packed previously-obfuscated binaries die at the OEP.
-        // Refuse with guidance instead of producing a broken executable.
+        // An exe_obfuscator-marked input carries self-check protections
+        // (anti-tamper self-hash / anti-debug / encryption stubs). Under the
+        // compression loader those payloads now run TEMP-EXTRACTED as a real
+        // process (the loader keys off the "EXEOBFv1" footer, same treatment
+        // as managed payloads), so the file-based self-hash and the OS
+        // loader's TLS/bootstrap semantics hold. Compress freely in either
+        // order; note the tradeoff (a temp file exists on disk at runtime).
         for p in &args.input {
             if let Ok(data) = std::fs::read(p) {
                 if has_obf_footer(&data) {
-                    // Managed payloads run temp-extracted as a REAL process
-                    // (pz1_loader run_managed_temp), so obfuscated .NET exes
-                    // survive compression; native payloads are manually
-                    // mapped in-memory where the self-check stubs die.
-                    let managed = advanced_obfuscator::PEFile::parse(data.clone())
-                        .map(|pe| dotnet::is_dotnet(&pe)).unwrap_or(false);
-                    if !managed {
-                        anyhow::bail!("{} was already obfuscated by exe_obfuscator - its self-check protections crash under the in-memory compression loader; compress the ORIGINAL binary instead (for .NET, obfuscated outputs compress fine)", p.display());
-                    }
-                    println!("  [i] {}: obfuscated .NET input - compressing (runs temp-extracted)", p.display());
+                    println!("  [i] {}: obfuscated input - compressing (self-check protections run via temp extraction at launch)", p.display());
                 }
             }
         }
@@ -4119,10 +4194,16 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
 
     // Dart AOT executables (dart compile exe): the embedded AOT snapshot is
     // located via EOF-relative file offsets, so ANY size change - overlay
-    // padding or appended stub sections - breaks the runtime ("is not an
-    // AOT snapshot"). Detect the runtime's diagnostic string and refuse.
-    // (the marker is 22 bytes - windows() length must match exactly)
-    let is_dart_aot = pe_file.data.windows(22).any(|w| w == b"is not an AOT snapshot");
+    // padding or appended stub sections - breaks the runtime. Detect the
+    // runtime's diagnostic string and refuse. The needle is XOR-encoded and
+    // decoded at runtime: storing it as a literal OR a plain byte array would
+    // land the contiguous bytes in this binary's own .rdata, and the detector
+    // would then refuse to obfuscate exe_obfuscator itself (observed).
+    const DART_ENC: [u8; 22] = [0xcc, 0xd6, 0x85, 0xcb, 0xca, 0xd1, 0x85, 0xc4,
+                               0xcb, 0x85, 0xe4, 0xea, 0xf1, 0x85, 0xd6, 0xcb,
+                               0xc4, 0xd5, 0xd6, 0xcd, 0xca, 0xd1];
+    let dart_needle: Vec<u8> = DART_ENC.iter().map(|b| b ^ 0xa5).collect();
+    let is_dart_aot = pe_file.data.windows(dart_needle.len()).any(|w| w == dart_needle.as_slice());
     if is_dart_aot && (args.protect_strings || args.encrypt_strings || args.no_encrypt_strings
         || args.encrypt_functions || args.encrypt_resources || args.encrypt_code
         || args.anti_debug || args.anti_tamper || args.advanced_protection || args.stealth)
@@ -4145,17 +4226,47 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
     // framework-dependent apphost (hostfxr.dll), a self-contained bundle has no
     // external host to detect, so match the bundle signature (SHA-256 of
     // ".net core bundle") and refuse.
-    const DOTNET_BUNDLE_SIG: &[u8] = &[
-        0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02,
-        0x14, 0xd7, 0xa0, 0x32, 0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18,
-        0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae,
-    ];
+    // SHA-256 of ".net core bundle", XOR-encoded: stored verbatim it lands in
+    // this binary's .rdata and the detector matches exe_obfuscator itself.
+    const BUNDLE_ENC: [u8; 32] = [
+        0x2e, 0xb7, 0xa7, 0x1c, 0xcf, 0xc4, 0x85, 0x9d, 0xd7, 0xde, 0x36,
+        0xa7, 0xb1, 0x72, 0x05, 0x97, 0xb6, 0x50, 0x1c, 0x43, 0x4a, 0x0b,
+        0x96, 0xbd, 0x4b, 0x9e, 0x88, 0x6b, 0x81, 0x16, 0xcf, 0x0b];
+    let dotnet_bundle_sig: Vec<u8> = BUNDLE_ENC.iter().map(|b| b ^ 0xa5).collect();
     let is_dotnet = dotnet::is_dotnet(&pe_file);
-    if !is_dotnet && pe_file.data.windows(DOTNET_BUNDLE_SIG.len()).any(|w| w == DOTNET_BUNDLE_SIG) {
+    if !is_dotnet && pe_file.data.windows(dotnet_bundle_sig.len()).any(|w| w == dotnet_bundle_sig.as_slice()) {
         anyhow::bail!(".NET single-file bundle detected (self-contained publish) - the embedded runtime+app bundle is located by a header offset/hash that any PE change breaks; obfuscate the app as a framework-dependent folder instead, or re-publish without PublishSingleFile");
     }
-    if crate::compress_cmd::is_pz1_packed(&pe_file.data) {
-        anyhow::bail!("input is a PZ1 self-extracting archive (-c output) - obfuscation appends sections/overlay after its EOF-relative payload footer and the loader loses the embedded app; obfuscate the ORIGINAL binary first, then compress the obfuscated output");
+    // PZ1 self-extracting archives (-c --single output). The loaders locate
+    // their payload footer by a backward tail scan (see c_loader), so they
+    // TOLERATE appended stub sections / overlay / certs - obfuscating the
+    // outer loader is allowed with a safety subset: import virtualization
+    // (api hashing) and entry virtualization would break the stub's own
+    // startup, so they are forced off; everything that appends or rewrites
+    // in place composes (verified: strongdb bundles obfuscated with the
+    // full remaining mega combo still extract and run).
+    let is_pz1 = crate::compress_cmd::is_pz1_packed(&pe_file.data)
+        || crate::compress_cmd::is_pz1_bundle(&pe_file.data);
+    if is_pz1 {
+        let mut notes = Vec::new();
+        if args.obfuscate_imports || args.max_protection { notes.push("--obfuscate-imports (the loader's own IAT must stay intact; forced off)"); }
+        if args.lazy_imports { notes.push("--lazy-imports (same IAT constraint)"); }
+        if args.vm_entry { notes.push("--vm-entry (entry virtualization)"); }
+        if args.steal_oep { notes.push("--steal-oep (entry moves)"); }
+        if !notes.is_empty() {
+            println!("  [i] PZ1 bundle obfuscation: {}", notes.join("; "));
+        }
+        args.obfuscate_imports = false;
+        args.lazy_imports = false;
+        args.vm_entry = false;
+        args.steal_oep = false;
+    }
+    if !is_dotnet && crate::pe_injector::has_startpe_footer(&pe_file.data) {
+        if args.av_safe {
+            println!("  [i] startpe-wrapped executable detected (PE3DATA footer): applying size-preserving in-place transforms only so the wrapper's EOF footer stays valid");
+        } else {
+            anyhow::bail!("startpe-wrapped executable detected (PE3DATA footer): the wrapper locates its signature at a fixed offset from EOF, so appending sections or overlays fails with 'file signature is invalid'. Obfuscate the inner binary BEFORE wrapping it with startpe, or use --av-safe for size-preserving in-place obfuscation");
+        }
     }
     println!("  Sections: {}", pe_file.sections.len());
 
@@ -4457,11 +4568,13 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
             !args.no_dotnet_consts,
             !args.no_dotnet_cflow,
             args.dotnet_flatten,
+            args.dotnet_junk_scale,
+            args.dotnet_poison,
             pass,
         ) {
             Ok(s) if s.rewritten > 0 => println!(
-                "  [✓] Rewrote {} method bodies ({} flattened, {} branches inverted, {} constants encoded, {} junk blocks, {} mutations)",
-                s.rewritten, s.flattened, s.inverted, s.consts, s.junk, s.mutated
+                "  [✓] Rewrote {} method bodies ({} flattened, {} branches inverted, {} constants encoded, {} junk blocks, {} mutations, {} junk instrs, {} poison runs)",
+                s.rewritten, s.flattened, s.inverted, s.consts, s.junk, s.mutated, s.nops, s.poisoned
             ),
             Ok(_) => println!("  [~] No eligible method bodies for IL rewriting"),
             Err(e) => println!("  [!] .NET IL rewriting failed: {e}"),
@@ -4918,40 +5031,7 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
     // misdirection for crackers browsing strings/disassembly; the real
     // licensing stubs are unaffected.
     if !is_dotnet && args.decoy_checks {
-        use rand::Rng;
-        let mut g = crate::obf_rng::rng();
-        let mut data: Vec<u8> = Vec::new();
-        for _ in 0..3 {
-            data.extend_from_slice(&[0x55, 0x8B, 0xEC]); // push ebp; mov ebp,esp
-            for _ in 0..g.gen_range(24..64usize) { data.push(g.gen()) }
-            data.push(0xC3); // ret
-            data.push(0);
-            while data.len() % 4 != 0 { data.push(0) }
-        }
-        for m in ["Invalid license key.", "License expired.", "Activation required.",
-                  "Registration failed.", "Thank you for registering.",
-                  "Serial number accepted."] {
-            data.extend_from_slice(m.as_bytes());
-            data.push(0);
-            while data.len() % 4 != 0 { data.push(0) }
-            let wide: Vec<u8> = m.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-            data.extend_from_slice(&wide);
-            data.extend_from_slice(&[0, 0]);
-            while data.len() % 4 != 0 { data.push(0) }
-        }
-        for n in ["ValidateLicense", "CheckRegistration", "VerifyActivation",
-                  "ValidateSerial", "EnsureLicensed"] {
-            data.extend_from_slice(n.as_bytes());
-            data.push(0);
-        }
-        let mut injector = crate::pe_injector::PEInjector::new(pe_file.data.clone())?;
-        match injector.add_section(".rdata", data, 0x4000_0040) {
-            Ok(_) => {
-                pe_file.set_data(injector.write());
-                println!("  [✓] decoy license checks: fake validator strings/code embedded");
-            }
-            Err(e) => println!("  [!] decoy-check section failed: {e}"),
-        }
+        native_bitmono::inject_decoy_license_checks(&mut pe_file)?;
     }
 
     // VM entry runs AFTER the padding/mutation passes: those sweep every
@@ -5059,6 +5139,10 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
     if at_dll_skip {
         println!("  [i] anti-tamper skipped: native DLL with code/function encryption (the self-hash + runtime-decryptor stub pair faults on DLL unload; encryption stays active)");
     }
+    // run list shared between the anti-tamper skip registration and the
+    // native-junk fill below (native_junk_padding consumes it verbatim so
+    // hash exclusions and fills agree byte for byte)
+    let mut njunk_runs: Vec<(u32, u32)> = Vec::new();
     if args.anti_tamper && !is_dotnet && !at_dll_skip {
         // When the function/resource decryptor is a TLS callback it runs
         // BEFORE the entry chain, so those ranges are already decrypted
@@ -5078,12 +5162,28 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
             }
             anyhow::ensure!(native_is_64bit(&pe_file),
                 "anti-tamper requires an x86-64 image (PE32+ with Machine=AMD64; its stub is x64 assembly)");
+            // --native-junk mutates padding runs AFTER the self-hash is baked:
+            // exclude exactly those (rva, len) ranges or every legitimate
+            // launch fails the integrity check (verified on strongdb). The
+            // SAME list must drive the fill later: scanning again at fill
+            // time runs over the re-encrypted ciphertext, where CC runs
+            // inside encrypted bodies no longer look like padding - the two
+            // scans diverge on big binaries and runs not in the skip list
+            // get junked (verified: sqlstudio self-crashed at TLS time).
+            if args.native_junk {
+                njunk_runs = native_bitmono::junk_padding_runs(&pe_file);
+                at_skips.extend(njunk_runs.iter().copied());
+            }
             native_shield::add_anti_tamper_skips(&mut pe_file, &at_skips)?;
             if let Some(fc) = &fcrypt {
                 native_shield::fcrypt_apply(&mut pe_file, fc);
             }
         } else {
             println!("  [*] Anti-tamper self-integrity check...");
+            if args.native_junk {
+                njunk_runs = native_bitmono::junk_padding_runs(&pe_file);
+                at_skips.extend(njunk_runs.iter().copied());
+            }
             if native_is_64bit(&pe_file) {
                 native_shield::add_anti_tamper_skips(&mut pe_file, &at_skips)?;
             } else {
@@ -5211,6 +5311,41 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
                     s.functions, s.regions, s.bytes, s.vm_regions),
                 Ok(_) => println!("  [i] native execution weaving - no regions applied"),
                 Err(e) => println!("  [!] native execution weaving failed: {e:#}"),
+            }
+        }
+    }
+
+    // Native-PE BitMono counterparts (opt-in). Run last among the native
+    // stages: they append an executable carrier section and patch call sites
+    // in place, so nothing after them may move code.
+    // The native code-encryption layers rewrite/decrypt code regions at
+    // runtime; trampoline patches inside those regions would be invalidated.
+    // The native anti-debug/string layers compose fine.
+    let native_code_layers = args.encrypt_code || args.advanced_protection;
+    let native_at = args.anti_tamper && !is_dotnet;
+    if !is_dotnet && args.native_calli && native_code_layers {
+        println!("  [i] --native-calli skipped (code-encryption layers active: --encrypt-code/--advanced-protection)");
+    }
+    if !is_dotnet && args.native_calli && native_at && !native_code_layers {
+        println!("  [i] --native-calli skipped (--anti-tamper self-hash is already baked; the trampolines' new section cannot be excluded)");
+    }
+    if !is_dotnet && (args.native_calli || args.native_junk) {
+        if args.native_junk {
+            let fc_ranges: &[(u32, u32)] = fcrypt.as_ref().map(|f| f.ranges.as_slice()).unwrap_or(&[]);
+            // anti-tamper registered a run list: fill exactly it (filtered by
+            // the fcrypt decrypt window). Without anti-tamper there is no
+            // skip list to stay consistent with - scan at fill time.
+            let runs: Option<&[(u32, u32)]> =
+                if (args.anti_tamper || args.max_protection) && !njunk_runs.is_empty() {
+                    Some(&njunk_runs)
+                } else { None };
+            if let Err(e) = native_bitmono::native_junk_padding(&mut pe_file, fc_ranges, runs) {
+                println!("  [!] native junk padding failed: {e}");
+            }
+        }
+        if args.native_calli && !native_code_layers && !native_at {
+            if let Err(e) = native_bitmono::native_call_indirect(&mut pe_file, 4096) {
+                println!("  [!] native calli failed: {e}");
             }
         }
     }
@@ -5616,6 +5751,97 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
         }
     }
 
+    // BitMono-parity IL/metadata protections. Re-parses exe_data, applies
+    // append-only surgery, hands the bytes back. Runs after the module
+    // initializer and ref-proxy so no mid-table insertion can shift under
+    // them. Each is OFF unless requested.
+    // Assembly-merged images pin the metadata root (it must stay at its
+    // original RVA for the loader); the BitMono splices relocate it and the
+    // re-parse below would lose the pin flag anyway. Skip the passes.
+    if is_dotnet && !args.merge_assemblies.is_empty()
+        && (args.dotnet_calli || args.dotnet_object_return || args.dotnet_anti_tooling
+            || args.dotnet_anti_breakpoints || args.dotnet_antidnspy || args.dotnet_locals_encode) {
+        println!("  [i] BitMono passes skipped: --merge-assemblies pins the metadata root");
+    }
+    if is_dotnet && args.merge_assemblies.is_empty()
+        && (args.dotnet_calli || args.dotnet_object_return || args.dotnet_anti_tooling
+        || args.dotnet_anti_breakpoints || args.dotnet_antidnspy || args.dotnet_locals_encode) {
+        match advanced_obfuscator::PEFile::parse(std::mem::take(&mut exe_data)) {
+            Ok(mut pe5) => {
+                if args.dotnet_anti_tooling {
+                    if let Err(e) = bitmono::inject_anti_tooling(&mut pe5) {
+                        println!("  [!] anti-tooling injection failed: {e}");
+                    }
+                }
+                if args.dotnet_antidnspy {
+                    if let Err(e) = bitmono::antidnspy(&mut pe5) {
+                        println!("  [!] antidnspy failed: {e}");
+                    }
+                }
+                if args.dotnet_locals_encode {
+                    if let Err(e) = bitmono::local_variable_encoding(&mut pe5, 512) {
+                        println!("  [!] locals-encode failed: {e}");
+                    }
+                }
+                if args.dotnet_anti_breakpoints {
+                    if let Err(e) = bitmono::inject_anti_breakpoints(&mut pe5, 512) {
+                        println!("  [!] anti-breakpoints failed: {e}");
+                    }
+                }
+                if args.dotnet_calli {
+                    let enc_rvas: Vec<(u32, u32)> = dn_encrypted.clone();
+                    if let Err(e) = bitmono::inject_calli(&mut pe5, 128, &enc_rvas) {
+                        println!("  [!] calli failed: {e}");
+                    }
+                }
+                if args.dotnet_object_return {
+                    let enc_rvas: Vec<(u32, u32)> = dn_encrypted.clone();
+                    if let Err(e) = bitmono::object_return_type(&mut pe5, 64, &enc_rvas) {
+                        println!("  [!] object-return failed: {e}");
+                    }
+                }
+                exe_data = std::mem::take(&mut pe5.data);
+            }
+            Err(e) => println!("  [!] bitmono pass re-parse failed: {e}"),
+        }
+    }
+
+    // PE-level polish (BitDecompiler parity): applied to the final bytes.
+    // Breaks Authenticode - warn when signing was requested.
+    if args.overlay_junk_kb > 0 {
+        if args.sign_pfx.is_some() {
+            // signing runs AFTER this block (run_cli tail) and hashes the
+            // final bytes - the overlay is covered by the signature.
+            println!("  [i] --overlay-junk-kb: the Authenticode signature (after signing) covers the appended overlay");
+        }
+        match advanced_obfuscator::PEFile::parse(std::mem::take(&mut exe_data)) {
+            Ok(mut pe6) => {
+                let n = bitmono::overlay_junk(&mut pe6, args.overlay_junk_kb);
+                println!("  [✓] overlay junk: {n} bytes appended (BitDecompiler parity)");
+                exe_data = std::mem::take(&mut pe6.data);
+            }
+            Err(e) => println!("  [!] PE polish re-parse failed: {e}"),
+        }
+    }
+
+    // Anti-tamper: the BitMono-parity passes above grow the file AFTER the
+    // self-hash tail was appended (module-init / ref-proxy time). The runtime
+    // derives its sample window from the FINAL file length, so re-append the
+    // tail over the post-pass file (same contract as the VM rekey path: the
+    // runtime reads the LAST 8 bytes; the stale tail is covered by the new).
+    if args.anti_tamper && at_tail_done && is_dotnet {
+        match advanced_obfuscator::PEFile::parse(std::mem::take(&mut exe_data)) {
+            Ok(mut pe7) => {
+                let _ = dotnet::vm_tamper_rekey(&mut pe7.data);
+                if let Err(e) = dotnet::append_selfhash_tail(&mut pe7, at_salt) {
+                    anyhow::bail!("anti-tamper self-hash re-tail after bitmono passes failed: {e}");
+                }
+                exe_data = std::mem::take(&mut pe7.data);
+            }
+            Err(e) => println!("  [!] anti-tamper re-tail re-parse failed: {e}"),
+        }
+    }
+
     if !at_tail_done {
         if let Some(wm) = &args.watermark {
             watermark::embed_binary(&mut exe_data, wm);
@@ -5765,9 +5991,17 @@ fn run_cli_inner(mut args: Args) -> Result<()> {
         }
     }
 
+    // The BitMono body-relocating passes move method bodies AFTER obfuscate_il
+    // captured its offset maps - a regenerated PDB would map sequence points
+    // to stale IL. Skip rather than ship wrong debug symbols.
+    let bitmono_reloc = args.dotnet_calli || args.dotnet_object_return
+        || args.dotnet_anti_breakpoints || args.dotnet_locals_encode;
+    if is_dotnet && pdb_remap_on && !dbg_maps.is_empty() && bitmono_reloc {
+        println!("  [i] PDB regeneration skipped (BitMono body-relocating passes invalidate the IL offset maps)");
+    }
     // Regenerate the Portable PDB for row-preserving il-obf builds: sequence
     // points / scopes remapped onto the new IL, same debug GUID as the PE.
-    if is_dotnet && pdb_remap_on && !dbg_maps.is_empty() {
+    if is_dotnet && pdb_remap_on && !dbg_maps.is_empty() && !bitmono_reloc {
         let in_pdb = std::path::Path::new(&args.input[0]).with_extension("pdb");
         regenerate_pdb_for_image(&dbg_maps, &in_pdb, std::path::Path::new(&args.output));
     }
@@ -6202,7 +6436,7 @@ fn run_folder_mode(args: &Args) -> Result<()> {
                     }
                 }
             }
-            let r = dotnet::obfuscate_il(&mut img.pe, !args.no_dotnet_cflow, !args.no_dotnet_consts, !args.no_dotnet_cflow, args.dotnet_flatten, pass);
+            let r = dotnet::obfuscate_il(&mut img.pe, !args.no_dotnet_cflow, !args.no_dotnet_consts, !args.no_dotnet_cflow, args.dotnet_flatten, args.dotnet_junk_scale, args.dotnet_poison, pass);
             dbg_maps[ii] = maps;
             match r {
                 Ok(s) if s.rewritten > 0 => println!(
@@ -6287,7 +6521,12 @@ fn run_folder_mode(args: &Args) -> Result<()> {
         match finalize_dotnet_image(img, args, &embed_deps) {
             Ok(()) => {
                 written += 1;
-                if pdb_remap_on && !dbg_maps[i].is_empty() {
+                let bm_reloc = args.dotnet_calli || args.dotnet_object_return
+                    || args.dotnet_anti_breakpoints || args.dotnet_locals_encode;
+                if pdb_remap_on && !dbg_maps[i].is_empty() && bm_reloc {
+                    println!("  [i] {}: PDB regeneration skipped (BitMono body-relocating passes invalidate the IL offset maps)", img_name(img));
+                }
+                if pdb_remap_on && !dbg_maps[i].is_empty() && !bm_reloc {
                     if let Some(out_pe_str) = img.path_hint.clone() {
                         let out_pe = PathBuf::from(&out_pe_str);
                         if let Ok(rel) = out_pe.strip_prefix(output_dir) {
@@ -6927,8 +7166,12 @@ fn finalize_dotnet_image(img: &mut dotnet::AssemblyImage, args: &Args, embed_dep
                 }
             }
         }
-        ls.filter(|s| s.expire_ticks.is_some() || s.hwid_hash.is_some() || s.lic_key_b64.is_some())
+        ls.filter(|s| s.expire_ticks.is_some() || s.notbefore_ticks.is_some()
+                       || s.hwid_hash.is_some() || s.lic_key_b64.is_some())
     };
+    // ciphertext RVAs handed to the BitMono-parity passes below (phantom
+    // call-site patches in encrypted bodies would corrupt the ciphertext)
+    let mut enc_rvas_all: Vec<(u32, u32)> = Vec::new();
     if dn_ad || dn_at || dn_res || dn_ff || !embed_deps.is_empty() || lock_spec_img.is_some() || args.dotnet_decoy || args.dotnet_decoy_code || args.serial_secret.is_some() || args.dotnet_rename_resources || args.anti_dump { // embed needs the module-init handler
         let stem = img.path_hint.as_ref()
             .and_then(|p| std::path::Path::new(p).file_stem())
@@ -6982,6 +7225,7 @@ fn finalize_dotnet_image(img: &mut dotnet::AssemblyImage, args: &Args, embed_dep
                         tasks.push((rva, len));
                     }
                 }
+                enc_rvas_all.extend(tasks.iter().copied());
                 let plan = if tasks.is_empty() { None } else { Some(dotnet::CryptPlan { tasks, key: dn_key }) };
                 let fn_is_exe = img.path_hint.as_deref().and_then(|p| std::path::Path::new(p).extension()).and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("exe")).unwrap_or(true);
                 let fn_fname = img.path_hint.as_deref().and_then(|p| std::path::Path::new(p).file_name()).and_then(|s| s.to_str()).unwrap_or("app.exe").to_string();
@@ -7083,6 +7327,57 @@ fn finalize_dotnet_image(img: &mut dotnet::AssemblyImage, args: &Args, embed_dep
             Err(e) => println!("  [!] {}: re-parse failed: {e}", img_name(img)),
         }
     }
+    // BitMono-parity passes (single-file pipeline parity): run after the
+    // module initializer and lazy/resource encryption, before watermark /
+    // strong-name / write. Each is opt-in; per-image failure leaves the image
+    // hardened without that pass. Bodies encrypted above are handed over as
+    // ciphertext RVAs so phantom call sites are not patched.
+    if !args.merge_assemblies.is_empty()
+        && (args.dotnet_calli || args.dotnet_object_return || args.dotnet_anti_tooling
+            || args.dotnet_anti_breakpoints || args.dotnet_antidnspy || args.dotnet_locals_encode) {
+        println!("  [i] {}: BitMono passes skipped (--merge-assemblies pins the metadata root)", img_name(img));
+    }
+    if args.merge_assemblies.is_empty()
+        && (args.dotnet_calli || args.dotnet_object_return || args.dotnet_anti_tooling
+        || args.dotnet_anti_breakpoints || args.dotnet_antidnspy || args.dotnet_locals_encode) {
+        let enc_rvas: Vec<(u32, u32)> = enc_rvas_all.clone();
+        match advanced_obfuscator::PEFile::parse(std::mem::take(&mut data)) {
+            Ok(mut pe5) => {
+                if args.dotnet_anti_tooling {
+                    if let Err(e) = bitmono::inject_anti_tooling(&mut pe5) {
+                        println!("  [!] {}: anti-tooling injection failed: {e}", img_name(img));
+                    }
+                }
+                if args.dotnet_antidnspy {
+                    if let Err(e) = bitmono::antidnspy(&mut pe5) {
+                        println!("  [!] {}: antidnspy failed: {e}", img_name(img));
+                    }
+                }
+                if args.dotnet_locals_encode {
+                    if let Err(e) = bitmono::local_variable_encoding(&mut pe5, 512) {
+                        println!("  [!] {}: locals-encode failed: {e}", img_name(img));
+                    }
+                }
+                if args.dotnet_anti_breakpoints {
+                    if let Err(e) = bitmono::inject_anti_breakpoints(&mut pe5, 512) {
+                        println!("  [!] {}: anti-breakpoints failed: {e}", img_name(img));
+                    }
+                }
+                if args.dotnet_calli {
+                    if let Err(e) = bitmono::inject_calli(&mut pe5, 128, &enc_rvas) {
+                        println!("  [!] {}: calli failed: {e}", img_name(img));
+                    }
+                }
+                if args.dotnet_object_return {
+                    if let Err(e) = bitmono::object_return_type(&mut pe5, 64, &enc_rvas) {
+                        println!("  [!] {}: object-return failed: {e}", img_name(img));
+                    }
+                }
+                data = std::mem::take(&mut pe5.data);
+            }
+            Err(e) => println!("  [!] {}: bitmono pass re-parse failed: {e}", img_name(img)),
+        }
+    }
     // IL virtualization runs LAST among metadata stages: the VM call table
     // baked into the blob holds MethodDef tokens, so every row-inserting
     // stage (module-init, lazy, member-order, dead-code) must already be done
@@ -7101,20 +7396,22 @@ fn finalize_dotnet_image(img: &mut dotnet::AssemblyImage, args: &Args, embed_dep
             },
             Err(e) => println!("  [!] {}: vm re-parse failed: {e}", img_name(img)),
         }
-        // re-append the anti-tamper self-hash tail over the post-VM file
-        // (same contract as the single-file path: the runtime check reads
-        // the LAST 8 bytes, the stale tail is covered by the new hash)
-        if dn_at {
-            match PEFile::parse(std::mem::take(&mut data)) {
-                Ok(mut pe2) => {
-                    let _ = dotnet::vm_tamper_rekey(&mut pe2.data);
-                    if let Err(e) = dotnet::append_selfhash_tail(&mut pe2, dn_salt) {
-                        anyhow::bail!("{}: anti-tamper self-hash tail (post-vm) failed: {e}", img_name(img));
-                    }
-                    data = std::mem::take(&mut pe2.data);
+    }
+    // Re-append the anti-tamper self-hash tail over the post-everything file
+    // (same contract as the single-file path: the runtime check reads the
+    // LAST 8 bytes, the stale tail is covered by the new hash). Unconditional
+    // for dn_at: the VM, the BitMono-parity passes, and any other late growth
+    // all invalidate the module-init-time tail. Idempotent when nothing grew.
+    if dn_at {
+        match PEFile::parse(std::mem::take(&mut data)) {
+            Ok(mut pe2) => {
+                let _ = dotnet::vm_tamper_rekey(&mut pe2.data);
+                if let Err(e) = dotnet::append_selfhash_tail(&mut pe2, dn_salt) {
+                    anyhow::bail!("{}: anti-tamper self-hash tail (post-finalize) failed: {e}", img_name(img));
                 }
-                Err(e) => anyhow::bail!("{}: anti-tamper self-hash tail post-vm re-parse failed: {e}", img_name(img)),
+                data = std::mem::take(&mut pe2.data);
             }
+            Err(e) => anyhow::bail!("{}: anti-tamper self-hash tail post-finalize re-parse failed: {e}", img_name(img)),
         }
     }
     // bail-after-create rewriters (ref-proxy / il-obf / weave) can leave a
@@ -7270,6 +7567,16 @@ fn obfuscate_native_file(src: &std::path::Path, dst: &std::path::Path, args: &Ar
         return Ok(());
     }
 
+    // startpe wrapper guard: its PE3DATA footer is addressed at a fixed offset
+    // from EOF, so size-changing layers break its self-signature. Size-
+    // preserving --av-safe runs are safe; otherwise copy the original through
+    // so a mixed folder still yields a runnable output set.
+    if crate::pe_injector::has_startpe_footer(&pe.data) && !args.av_safe {
+        println!("  [!] skipping {}: startpe-wrapped (PE3DATA footer at fixed EOF offset) - obfuscate the inner binary before wrapping with startpe, or use --av-safe for size-preserving in-place obfuscation", src.display());
+        if src != dst { let _ = fs::copy(src, dst); }
+        return Ok(());
+    }
+
     // Anti-tamper chains to the current entry point; an image without one
     // (AddressOfEntryPoint == 0) would get a stub that jumps to RVA 0.
     if args.anti_tamper {
@@ -7341,6 +7648,26 @@ fn obfuscate_native_file(src: &std::path::Path, dst: &std::path::Path, args: &Ar
         }
     }
 
+    // Parity with the single-file pipeline: anti-VM + native decoy checks
+    // (previously silent no-ops in folder mode), and honest notes for the
+    // single-file-only experimental variants.
+    if args.anti_vm {
+        if native_is_64bit(&pe) {
+            native_locks::NativeLocks::apply_antivm(&mut pe)?;
+        } else {
+            native_locks_x86::NativeLocksX86::apply_antivm(&mut pe)?;
+        }
+    }
+    if args.decoy_checks {
+        native_bitmono::inject_decoy_license_checks(&mut pe)?;
+    }
+    if args.lazy_imports {
+        println!("  [i] {}: --lazy-imports is single-file only (experimental; the verified --obfuscate-imports ran instead)", src.display());
+    }
+    if args.full_virtualprotect {
+        println!("  [i] {}: --full-virtualprotect is single-file only (alternative string-decryption stub)", src.display());
+    }
+
     // mirror of the single-file flow: fcrypt result is KEPT so the
     // anti-tamper hash can cover the pre-entry preimage when the decryptor
     // is a TLS callback; anti-tamper runs even without protect-strings (it
@@ -7379,6 +7706,9 @@ fn obfuscate_native_file(src: &std::path::Path, dst: &std::path::Path, args: &Ar
     if at_dll_skip {
         println!("  [i] anti-tamper skipped: native DLL with code/function encryption (the self-hash + runtime-decryptor stub pair faults on DLL unload; encryption stays active)");
     }
+    // run list shared between the anti-tamper skip registration and the
+    // native-junk fill below (both sides must agree byte for byte)
+    let mut njunk_runs: Vec<(u32, u32)> = Vec::new();
     if args.anti_tamper && !at_dll_skip {
         anyhow::ensure!(native_is_64bit(&pe),
             "anti-tamper requires an x86-64 image (PE32+ with Machine=AMD64; its stub is x64 assembly)");
@@ -7393,11 +7723,33 @@ fn obfuscate_native_file(src: &std::path::Path, dst: &std::path::Path, args: &Ar
         }
         let mut at_skips = ps_ranges;
         at_skips.extend(aphx_scrub.iter().copied());
+        // --native-junk fills padding runs after the hash is baked; exclude
+        // them (same contract as the single-file path). The SAME list drives
+        // the fill below: re-scanning after the ciphertext is restored finds
+        // different runs (CC fields inside encrypted bodies disappear), and
+        // filled-but-unskipped ranges fail the runtime self-check at TLS time.
+        if args.native_junk {
+            njunk_runs = native_bitmono::junk_padding_runs(&pe);
+            at_skips.extend(njunk_runs.iter().copied());
+        }
         native_shield::add_anti_tamper_skips(&mut pe, &at_skips)?;
         if preimage {
             if let Some(fc) = &fcrypt {
                 native_shield::fcrypt_apply(&mut pe, fc);
             }
+        }
+    }
+
+    // Native junk padding (folder path): parity with the single-file hook.
+    // Runs overlapping fcrypt-encrypted bodies are skipped (their ciphertext
+    // terminators qualify adjacent CC fields as unreachable; junking them
+    // corrupts the runtime decrypt window). With anti-tamper active, the fill
+    // uses the run list registered above so hash skips and fills agree.
+    if args.native_junk {
+        let fc_ranges: &[(u32, u32)] = fcrypt.as_ref().map(|f| f.ranges.as_slice()).unwrap_or(&[]);
+        let runs: Option<&[(u32, u32)]> = if !njunk_runs.is_empty() { Some(&njunk_runs) } else { None };
+        if let Err(e) = native_bitmono::native_junk_padding(&mut pe, fc_ranges, runs) {
+            println!("  [!] {}: native junk padding failed: {e}", src.display());
         }
     }
 
@@ -7516,6 +7868,19 @@ fn obfuscate_native_file(src: &std::path::Path, dst: &std::path::Path, args: &Ar
     if args.corflags.is_some() || args.subsystem.is_some() {
         let cf = match &args.corflags { Some(s) => Some(parse_num_u32(s)?), None => None };
         let _ = dotnet::apply_pe_overrides(&mut out, cf, args.subsystem);
+    }
+    // Mark output as processed (same contract as the single-file path): the
+    // obf footer drives the re-obfuscation and compress guards. Without it
+    // folder-mode outputs slipped past both: re-processing corrupted them,
+    // and compressing a self-check-hardened native produced an exe that dies
+    // under the in-memory loader (the guard's entire reason to exist).
+    if (args.protect_strings || args.encrypt_strings || args.encrypt_functions
+        || args.encrypt_resources || args.encrypt_code || args.anti_debug
+        || args.anti_tamper || args.advanced_protection || args.stealth
+        || args.dotnet_lazy_decrypt)
+        && !crate::pe_injector::has_pyinstaller_archive(&out)
+    {
+        append_obf_footer(&mut out);
     }
     fs::write(dst, &out)
         .with_context(|| format!("failed to write native output: {dst:?}"))?;
@@ -7689,7 +8054,7 @@ fn run_multi_mode(args: &Args) -> Result<()> {
                     }
                 }
                 }
-                let r = dotnet::obfuscate_il(&mut img.pe, !args.no_dotnet_cflow, !args.no_dotnet_consts, !args.no_dotnet_cflow, args.dotnet_flatten, pass);
+                let r = dotnet::obfuscate_il(&mut img.pe, !args.no_dotnet_cflow, !args.no_dotnet_consts, !args.no_dotnet_cflow, args.dotnet_flatten, args.dotnet_junk_scale, args.dotnet_poison, pass);
                 dbg_maps[ii] = maps;
                 match r {
                     Ok(s) if s.rewritten > 0 => println!(

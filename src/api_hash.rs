@@ -119,11 +119,22 @@ fn cstr(pe: &PEFile, off: usize) -> Option<String> {
 /// assumes the on-disk import table stays intact; removing descriptors
 /// breaks the handover. Detect the common markers and skip.
 fn is_packed(pe: &PEFile) -> bool {
-    // PZ1: stub marker + big compressed overlay
+    // PZ1: stub marker + big compressed overlay. XOR-encoded needle so the
+    // plain bytes never land in this binary's .rdata (self-detection), and a
+    // >1 MiB overlay so code-immediate matches don't count. The footer can
+    // also sit at the file TAIL (single-file bundles), so consult the
+    // shared detector - import virtualization would break the loader's
+    // own resolution the same way it breaks UPX.
+    const PZ1_ENC: [u8; 4] = [0xf5, 0xff, 0x94, 0xf6];
+    let pz1_magic: Vec<u8> = PZ1_ENC.iter().map(|b| b ^ 0xa5).collect();
+    let overlay = pe.data.len().saturating_sub(
+        pe.sections.iter().map(|s| s.raw_address as usize + s.raw_size as usize).max().unwrap_or(0));
+    if overlay < 1024 * 1024 { return false; }
     let scan = &pe.data[..pe.data.len().min(0x100_000)];
-    if scan.windows(4).any(|w| w == b"PZ1S") { return true }
+    if scan.windows(4).any(|w| w == pz1_magic.as_slice()) { return true }
+    crate::compress_cmd::is_pz1_packed(&pe.data) || crate::compress_cmd::is_pz1_bundle(&pe.data)
     // UPX-style section names
-    pe.sections.iter().any(|s| {
+    || pe.sections.iter().any(|s| {
         let n = s.name.to_ascii_lowercase();
         n.starts_with("upx") || n.starts_with(".upx")
     })

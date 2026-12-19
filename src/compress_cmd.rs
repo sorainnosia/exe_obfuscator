@@ -190,18 +190,104 @@ pub fn run(input: &Path, output: &Path, single: bool, dedup: bool, level: i32, a
 /// a loader whose own-file reads hit the OUTER archive and crashes. Both
 /// callers refuse with guidance instead.
 pub fn is_pz1_packed(data: &[u8]) -> bool {
-    if data.len() >= 12 && &data[data.len() - 4..] == b"PZ1S" {
-        let plen = u64::from_le_bytes(data[data.len() - 12..data.len() - 4].try_into().unwrap()) as usize;
-        if plen > 0 && plen + 12 <= data.len() { return true }
-    }
-    if data.len() >= 16 {
-        let plen = u64::from_le_bytes(data[data.len() - 16..data.len() - 8].try_into().unwrap()) as usize;
-        let key = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
-        if plen >= 4 && plen + 16 <= data.len() {
-            let kb = key.to_le_bytes();
-            let off = data.len() - 16 - plen;
-            if (0..4).all(|i| data[off + i] ^ kb[i & 7] == b"PZ1R"[i]) { return true }
+    let fl = data.len();
+    if fl < 16 { return false }
+    let lo = fl.saturating_sub(32 * 1024 * 1024);
+    // legacy: [u64 len]["PZ1S"] whose payload starts with the PZ1R magic;
+    // backward tail scan (up to 32 MiB): plain EOF-4 checks missed bundles
+    // with version/manifest resources appended after the footer (verified:
+    // the obfuscator processed such a bundle and the output silently died)
+    let mut p = fl;
+    while p >= lo + 12 {
+        if &data[p - 4..p] != b"PZ1S" { if p == lo + 12 { break } p -= 1; continue }
+        let n = u64::from_le_bytes(data[p - 12..p - 4].try_into().unwrap()) as usize;
+        if n >= 4 && n + 12 <= p {
+            let start = p - 12 - n;
+            if start >= 4 && &data[start..start + 4] == b"PZ1R" { return true }
         }
+        if p == lo + 12 { break }
+        p -= 1;
+    }
+    // stealth: [u64 len][u64 key] - validate via the post-XOR stream magic
+    let mut p = fl;
+    while p >= lo + 16 {
+        let n = u64::from_le_bytes(data[p - 16..p - 8].try_into().unwrap()) as usize;
+        if n < 4 || n + 16 > p { if p == lo + 16 { break } p -= 1; continue }
+        let start = p - 16 - n;
+        if start < 4 { continue }
+        let key = u64::from_le_bytes(data[p - 8..p].try_into().unwrap());
+        let kb = key.to_le_bytes();
+        if (0..4).all(|i| data[start + i] ^ kb[i & 7] == b"PZ1R"[i]) { return true }
+        if p == lo + 16 { break }
+        p -= 1;
+    }
+    false
+}
+
+/// Bundle variant: [u64 mstart][u64 mlen]["PZ1B"] (legacy). Same tail-scan
+/// rationale as is_pz1_packed (the bundle loader's footer sits under any
+/// post-pack appended data too).
+pub fn is_pz1_bundle(data: &[u8]) -> bool {
+    let fl = data.len();
+    if fl < 24 { return false }
+    let lo = fl.saturating_sub(32 * 1024 * 1024);
+    // legacy: magic-tagged
+    let mut p = fl;
+    while p >= lo + 20 {
+        if &data[p - 4..p] != b"PZ1B" { if p == lo + 20 { break } p -= 1; continue }
+        let ms = u64::from_le_bytes(data[p - 20..p - 12].try_into().unwrap()) as usize;
+        let ml = u64::from_le_bytes(data[p - 12..p - 4].try_into().unwrap()) as usize;
+        if ml >= 8 && ms.checked_add(ml).map_or(false, |e| e <= p - 20) {
+            return true;
+        }
+        if p == lo + 20 { break }
+        p -= 1;
+    }
+    // stealth: [u64 mstart][u64 mlen][u64 xor_key]; validate by fully parsing
+    // the post-XOR manifest (entry names + offsets) - the header sanity alone
+    // false-fired on the obfuscator's own image (an embedded loader blob
+    // forms a plausible-looking candidate inside 13 MB of code)
+    let mut p = fl;
+    while p >= lo + 24 {
+        let ms = u64::from_le_bytes(data[p - 24..p - 16].try_into().unwrap()) as usize;
+        let ml = u64::from_le_bytes(data[p - 16..p - 8].try_into().unwrap()) as usize;
+        if ml >= 8 && ms.checked_add(ml).map_or(false, |e| e <= p - 24) {
+            let key = u64::from_le_bytes(data[p - 8..p].try_into().unwrap());
+            let kb = key.to_le_bytes();
+            let dec = |i: usize| data[i] ^ kb[i & 7];
+            let count = u32::from_le_bytes([dec(ms), dec(ms + 1), dec(ms + 2), dec(ms + 3)]) as usize;
+            let main_index = u32::from_le_bytes([dec(ms + 4), dec(ms + 5), dec(ms + 6), dec(ms + 7)]) as usize;
+            if count >= 1 && count <= 4096 && main_index < count {
+                // full manifest walk, new (footer-relative) format first, old
+                // (absolute) format as fallback - both are live in the wild
+                let mut ok = false;
+                for rel_base in [Some(ms), None] {
+                    let mut pos = ms + 8;
+                    let mend = ms + ml;
+                    let mut all = true;
+                    for _ in 0..count {
+                        if pos + 4 > mend { all = false; break }
+                        let nl = u32::from_le_bytes([dec(pos), dec(pos + 1), dec(pos + 2), dec(pos + 3)]) as usize;
+                        pos += 4;
+                        if nl == 0 || nl > 512 || pos + nl + 16 > mend { all = false; break }
+                        if !(0..nl).all(|k| { let c = dec(pos + k); c >= 0x20 && c < 0x7f }) { all = false; break }
+                        pos += nl;
+                        let off = u64::from_le_bytes((0..8).map(|k| dec(pos + k)).collect::<Vec<u8>>().try_into().unwrap());
+                        let elen = u64::from_le_bytes((0..8).map(|k| dec(pos + 8 + k)).collect::<Vec<u8>>().try_into().unwrap());
+                        pos += 16;
+                        let abs_end = match rel_base {
+                            Some(base) => base as u64 + off + elen,
+                            None => off + elen,
+                        };
+                        if abs_end > (p - 24) as u64 { all = false; break }
+                    }
+                    if all && pos == mend { ok = true; break }
+                }
+                if ok { return true }
+            }
+        }
+        if p == lo + 24 { break }
+        p -= 1;
     }
     false
 }
@@ -531,13 +617,19 @@ pub fn run_bundle(inputs: &[PathBuf], main_name: &str, output: &Path, dedup: boo
         payloads.push(packed);
     }
 
-    // manifest: u32 count, u32 main_index, then per file u32 name_len, name, u64 off, u64 len
-    let build_manifest = |mstart: u64| -> Vec<u8> {
+    // manifest: u32 count, u32 main_index, then per file u32 name_len, name, u64 off, u64 len.
+    // Entry offsets are relative to the MANIFEST START, and the footer stores
+    // the manifest's distance BEHIND the footer (mback) - both shift-invariant,
+    // so post-pack appends/inserts (obfuscator stub sections, Authenticode,
+    // overlay junk) cannot orphan the payloads (verified by obfuscating
+    // bundles with the full stub-layer set; loaders fall back to the old
+    // absolute format for pre-change bundles).
+    let build_manifest = || -> Vec<u8> {
         let mut m = Vec::new();
         m.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
         m.extend_from_slice(&(main_index as u32).to_le_bytes());
         let mlen = 8 + names.iter().map(|n| 4 + n.len() + 16).sum::<usize>() as u64;
-        let mut cur = mstart + mlen;
+        let mut cur = mlen; // relative to manifest start
         for (n, p) in names.iter().zip(payloads.iter()) {
             m.extend_from_slice(&(n.len() as u32).to_le_bytes());
             m.extend_from_slice(n.as_bytes());
@@ -573,9 +665,12 @@ pub fn run_bundle(inputs: &[PathBuf], main_name: &str, output: &Path, dedup: boo
     // the exact region fit plus a post-decrypt manifest sanity parse).
     let key: u64 = if stealth { crate::obf_rng::rng().gen() } else { 0 };
 
-    // append manifest + payloads (+XOR) + footer (offsets relative to the FINAL file)
+    // append manifest + payloads (+XOR) + footer. Footer field 1 is mback =
+    // distance from the footer start back to the manifest (shift-invariant).
     let mstart = fs::metadata(&out_exe)?.len();
-    let manifest = build_manifest(mstart);
+    let manifest = build_manifest();
+    let footer_pos = mstart + manifest.len() as u64 + payloads.iter().map(|p| p.len() as u64).sum::<u64>();
+    let mback = footer_pos - mstart;
     {
         let mut f = OpenOptions::new().append(true).open(&out_exe)?;
         let mut region = manifest.clone();
@@ -587,7 +682,7 @@ pub fn run_bundle(inputs: &[PathBuf], main_name: &str, output: &Path, dedup: boo
         } else {
             f.write_all(&region)?;
         }
-        f.write_all(&mstart.to_le_bytes())?;
+        f.write_all(&mback.to_le_bytes())?;
         f.write_all(&(manifest.len() as u64).to_le_bytes())?;
         if stealth {
             f.write_all(&key.to_le_bytes())?;
@@ -596,24 +691,28 @@ pub fn run_bundle(inputs: &[PathBuf], main_name: &str, output: &Path, dedup: boo
         }
     }
 
-    // verify the written bundle end-to-end
-    let mut check = fs::read(&out_exe)?;
+    // verify the written bundle end-to-end (new format: footer field 1 is
+    // mback = manifest distance behind the footer; entry offsets are relative
+    // to the manifest start)
+    let check = fs::read(&out_exe)?;
     let fl = check.len();
     let footer_len = if stealth { 24usize } else { 20usize };
+    anyhow::ensure!(fl >= footer_len, "bundle too small");
+    let mback = u64::from_le_bytes(check[fl - footer_len..fl - footer_len + 8].try_into().unwrap()) as usize;
+    let cmlen = u64::from_le_bytes(check[fl - footer_len + 8..fl - footer_len + 16].try_into().unwrap()) as usize;
+    let footer_pos = fl - footer_len;
+    anyhow::ensure!(mback <= footer_pos && cmlen >= 8 && mback >= cmlen,
+                    "bundle manifest outside region");
+    let cstart = footer_pos - mback;
+    let mut check = check;
     if stealth {
-        anyhow::ensure!(fl >= footer_len, "bundle too small");
-        let cstart_v = u64::from_le_bytes(check[fl - footer_len..fl - footer_len + 8].try_into().unwrap()) as usize;
-        let cmlen = u64::from_le_bytes(check[fl - footer_len + 8..fl - footer_len + 16].try_into().unwrap()) as usize;
-        anyhow::ensure!(cstart_v + cmlen <= fl - footer_len && cmlen >= 8,
-                        "stealth bundle manifest outside region");
         let kb = key.to_le_bytes();
-        for (i, b) in check[cstart_v..fl - footer_len].iter_mut().enumerate() {
+        for (i, b) in check[cstart..footer_pos].iter_mut().enumerate() {
             *b ^= kb[i & 7];
         }
     } else {
         anyhow::ensure!(&check[fl - 4..] == BUNDLE_MAGIC, "bundle footer missing");
     }
-    let cstart = u64::from_le_bytes(check[fl - footer_len..fl - footer_len + 8].try_into().unwrap()) as usize;
     let m = &check[cstart..cstart + manifest.len()];
     anyhow::ensure!(m == manifest.as_slice(), "bundle manifest mismatch");
     let mut pos = 8usize;
@@ -622,7 +721,9 @@ pub fn run_bundle(inputs: &[PathBuf], main_name: &str, output: &Path, dedup: boo
         anyhow::ensure!(&m[pos..pos + nl] == n.as_bytes(), "bundle name mismatch"); pos += nl;
         let off = u64::from_le_bytes(m[pos..pos + 8].try_into().unwrap()) as usize; pos += 8;
         let len = u64::from_le_bytes(m[pos..pos + 8].try_into().unwrap()) as usize; pos += 8;
-        anyhow::ensure!(pz1::decompress(&check[off..off + len]) == fs::read(&inputs[i])?,
+        let abs = cstart + off;
+        anyhow::ensure!(abs + len <= footer_pos, "bundle payload outside region");
+        anyhow::ensure!(pz1::decompress(&check[abs..abs + len]) == fs::read(&inputs[i])?,
                         "bundle payload {} mismatch", n);
     }
     println!("[PZ1B] bundle : {} ({} files, main '{}', {} bytes). Extracts to a temp dir and runs '{}' on launch.",

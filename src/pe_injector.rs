@@ -11,9 +11,13 @@ const IMAGE_SCN_MEM_WRITE: u32 = 0x80000000;
 /// PyInstaller 4+ CArchive cookie ("MEI\x0c\x0b\x0a\x0b\x0e") or the ZIP
 /// End-Of-Central-Directory record ("PK\x05\x06") of a PyInstaller 3.x build.
 pub fn has_pyinstaller_archive(data: &[u8]) -> bool {
+    // XOR-encoded needles (see main.rs Dart check): stored as plain bytes they
+    // would land in this binary's .rdata and make the detector match itself.
+    const MEI_ENC: [u8; 8] = [0xe8, 0xe0, 0xec, 0xa9, 0xae, 0xaf, 0xae, 0xab];
+    let mei_magic: Vec<u8> = MEI_ENC.iter().map(|b| b ^ 0xa5).collect();
     let tail_start = data.len().saturating_sub(65536 + 22);
     let tail = &data[tail_start..];
-    if tail.windows(8).any(|w| w == b"MEI\x0c\x0b\x0a\x0b\x0e") {
+    if tail.windows(8).any(|w| w == mei_magic.as_slice()) {
         return true;
     }
     let mut i = 0usize;
@@ -29,6 +33,20 @@ pub fn has_pyinstaller_archive(data: &[u8]) -> bool {
         i = at + 1;
     }
     false
+}
+
+/// Detect a startpe-wrapped executable: the wrapper appends a "PE3DATA\0"
+/// footer and locates it at a fixed offset from EOF (`file_size - footer_len`
+/// in the wrapper stub), so any change to file size (new section or overlay)
+/// makes the wrapper reject the image with "file signature is invalid".
+pub fn has_startpe_footer(data: &[u8]) -> bool {
+    if data.len() < 16 { return false; }
+    // XOR-encoded needle (see has_pyinstaller_archive)
+    const PE3_ENC: [u8; 8] = [0xf5, 0xe0, 0x96, 0xe1, 0xe4, 0xf1, 0xe4, 0xa5];
+    let pe3_magic: Vec<u8> = PE3_ENC.iter().map(|b| b ^ 0xa5).collect();
+    let tail_start = data.len().saturating_sub(1024);
+    let tail = &data[tail_start..];
+    tail.windows(8).any(|w| w == pe3_magic.as_slice())
 }
 
 /// Section header structure (40 bytes)
@@ -207,13 +225,13 @@ impl PEInjector {
             let last = self.get_last_section()?;
             (last.pointer_to_raw_data + last.size_of_raw_data) as usize
         };
-        // PyInstaller computes its archive start relative to the EOF cookie /
-        // ZIP EOCD, so inserting the section BEFORE the archive keeps the EOCD
-        // at EOF and stays valid; appending the section at EOF breaks startup
-        // ("No module named 'encodings'"). Other appended overlays keep the
-        // legacy append-at-EOF placement.
-        let insert_before_archive = self.data.len() > last_raw_end + 64
-            && has_pyinstaller_archive(&self.data);
+        // Insert BEFORE any existing trailing overlay (PyInstaller CArchive,
+        // startpe/zstd self-extracting wrappers, SFX archives). Keeps the
+        // payload at EOF and immediately after the last section's raw data;
+        // appending at EOF detaches the payload from the last section and
+        // breaks self-verifying wrappers (observed: startpe-wrapped
+        // cmirror.exe -> "file signature is invalid").
+        let insert_before_archive = self.data.len() > last_raw_end + 64;
         let new_raw_address = if self.data.len() > last_raw_end + 64 && !insert_before_archive {
             align_to(self.data.len(), file_alignment) as u32
         } else {

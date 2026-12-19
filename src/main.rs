@@ -7167,7 +7167,9 @@ fn finalize_dotnet_image(img: &mut dotnet::AssemblyImage, args: &Args, embed_dep
             }
         }
         ls.filter(|s| s.expire_ticks.is_some() || s.notbefore_ticks.is_some()
-                       || s.hwid_hash.is_some() || s.lic_key_b64.is_some())
+                       || s.hwid_hash.is_some() || s.lic_key_b64.is_some()
+                       || s.trial_runs.is_some() || s.trial_days.is_some()
+                       || s.vm_check)
     };
     // ciphertext RVAs handed to the BitMono-parity passes below (phantom
     // call-site patches in encrypted bodies would corrupt the ciphertext)

@@ -10231,6 +10231,12 @@ pub fn encrypt_user_strings(pe: &mut PEFile, keep_literals: &std::collections::H
         data[base..base + size].windows(needle.len()).position(|w| w == needle).map(|p| p)
     };
     let mut str_adds: Vec<Vec<u8>> = Vec::new();
+    // re-obfuscation stamp: an orphan #Strings entry marking this assembly as
+    // string-encrypted. is_already_obfuscated matches it so a second
+    // obfuscation pass is refused (double-encrypting the #US heap corrupts
+    // every string - the existing NativeMethods-alias heuristic only covers
+    // module-init outputs, so protect-strings-only builds slipped through).
+    str_adds.push(b"EXEOBFv1STR\0".to_vec());
     let mut str_index = |adds: &mut Vec<Vec<u8>>, s: &str| -> usize {
         let b = s.as_bytes();
         if let Some(i) = find_str(b) { return i }
@@ -26808,7 +26814,12 @@ pub fn is_already_obfuscated(pe: &PEFile) -> bool {
             if ALIASES.contains(&mn.as_str()) { hits += 1; }
         }
     }
-    hits >= 3
+    if hits >= 3 { return true }
+    // string-encryption-only outputs carry no module init; they leave an
+    // orphan stamp entry in #Strings instead (see encrypt_user_strings)
+    let sb = streams.strings.0;
+    let send = (sb + streams.strings.1).min(pe.data.len());
+    pe.data.get(sb..send).map_or(false, |heap| heap.windows(12).any(|w| w == b"EXEOBFv1STR\0"))
 }
 
 /// method_range without an AssemblyImage (tables + raw data).

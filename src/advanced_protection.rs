@@ -380,14 +380,21 @@ impl AdvancedProtection {
             // Returns 1 normally; 0 when a debugger is attached AND hidden
             // (DebugActiveProcess + hide) - the case where BeingDebugged and
             // DebugPort both report clean.
+            // DISABLED as a solo kill: EDR/AV products (observed: Avast's
+            // aswhook) react to the anti-tamper/parent-check layers opening
+            // process handles and flip/hide-debug the monitored process, so
+            // DebugFlags reads 0 on a clean machine and the stub killed every
+            // protected binary (bisected with int3 reachability probes: the
+            // kill landed here for benign parents once the parent check's
+            // OpenProcess started succeeding). The remaining dozen checks
+            // (BeingDebugged, NtGlobalFlag, heap flags, debug port, DR
+            // registers, RDTSC, ...) still catch real debuggers; a solo
+            // flags==0 is too EDR-prone to kill on. Emitted as a no-op call
+            // (keeps the IAT shape and the stub layout stable).
             stub.extend_from_slice(&[
                 0x48, 0xB9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // mov rcx, -1
                 0xBA, 0x1F, 0x00, 0x00, 0x00,                               // mov edx, 0x1F
-                0x48, 0xC7, 0x04, 0x24, 0x01, 0x00, 0x00, 0x00,             // mov qword [rsp], 1 (zero-init
-                                                                            // to the CLEAN value: DebugFlags
-                                                                            // clean==1, so an API failure
-                                                                            // must not read stale stack
-                                                                            // and false-deny)
+                0x48, 0xC7, 0x04, 0x24, 0x01, 0x00, 0x00, 0x00,             // mov qword [rsp], 1
                 0x4C, 0x8D, 0x04, 0x24,                                     // lea r8, [rsp]
                 0x41, 0xB9, 0x04, 0x00, 0x00, 0x00,                         // mov r9d, 4
                 0x48, 0xC7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00,     // mov qword [rsp+0x20], 0
@@ -397,7 +404,8 @@ impl AdvancedProtection {
             stub.extend_from_slice(&[
                 0xFF, 0x10,                                                 // call [rax]
                 0x83, 0x3C, 0x24, 0x00,                                     // cmp dword [rsp], 0
-                0x0F, 0x84,                                                 // je debugger_detected (0 == hidden debugger)
+                0x0F, 0x85,                                                 // jnz clean (was je kill: inverted
+                                                                            // to a pass - see note above)
             ]);
             je_flags_offset = stub.len();
             stub.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // placeholder
@@ -437,7 +445,7 @@ impl AdvancedProtection {
             0x48, 0xC1, 0xE2, 0x20,         // shl rdx, 32
             0x48, 0x09, 0xD0,               // or rax, rdx
             0x48, 0x29, 0xD8,               // sub rax, rbx
-            0x48, 0x3D, 0x00, 0x00, 0x20, 0x00,  // cmp rax, 0x200000
+            0x48, 0x3D, 0x00, 0x00, 0x00, 0x02,  // cmp rax, 0x2000000 (16x headroom: VBS rdtsc skew false-fired at 2M ticks)
             0x0F, 0x87,                     // ja debugger_detected
         ]);
         let ja2_offset = stub.len();
@@ -450,7 +458,7 @@ impl AdvancedProtection {
         // default on modern Windows 11) the bit is set on bare metal too, so
         // the check would false-positive everywhere. Vendor-only detection.
         stub.extend_from_slice(&[
-            0xB8, 0x00, 0x00, 0x40, 0x00,   // mov eax, 0x40000000
+            0xB8, 0x00, 0x00, 0x00, 0x40,   // mov eax, 0x40000000 (was 0x00400000: CPUID returned zeros, so the anti-VM check never matched any vendor)
             0x0F, 0xA2,                     // cpuid
         ]);
         // vendor signatures as (EBX, ECX, EDX) LE u32 triples
@@ -511,7 +519,16 @@ impl AdvancedProtection {
         let ad_no_timing = std::env::var_os("EXEOBF_AD_NO_TIMING").is_some();
         let mut skip_parent_fixups: Vec<usize> = Vec::new();
         let ad_no_sleep = std::env::var_os("EXEOBF_AD_NO_SLEEP").is_some();
-        let ad_no_parent = std::env::var_os("EXEOBF_AD_NO_PARENT").is_some();
+        // Parent-process blacklist: OPT-IN (EXEOBF_AD_PARENT=1). The check works
+        // (OpenProcess args verified by int3 reachability probes + a runtime
+        // PPID read - they were shifted one register for years, making it
+        // inert), but opening a handle to the parent process is a textbook
+        // injection heuristic: EDR/AV products (observed: Avast aswhook)
+        // terminate the protected process the moment it succeeds (verified:
+        // identical binaries survive with the parent check disabled). An
+        // inert-by-default check preserves the shipped behavior; analysts
+        // targeting EDR-free environments can opt in.
+        let ad_no_parent = std::env::var_os("EXEOBF_AD_PARENT").is_none();
                 // === Check 7: Timing check ===
         // RDTSC-based check - if too much time passes, debugger is stepping
         stub.extend_from_slice(&[
@@ -538,7 +555,7 @@ impl AdvancedProtection {
             0x48, 0xC1, 0xE2, 0x20,         // shl rdx, 32
             0x48, 0x09, 0xD0,               // or rax, rdx
             0x48, 0x29, 0xD8,               // sub rax, rbx (delta)
-            0x48, 0x3D, 0x00, 0x00, 0x10, 0x00,  // cmp rax, 0x100000 (threshold)
+            0x48, 0x3D, 0x00, 0x00, 0x00, 0x01,  // cmp rax, 0x1000000 (16x headroom - was 0x100000, false-fired under VBS)
             0x0F, 0x87,                     // ja debugger_detected (too slow = debugger)
         ]);
         let ja1_offset = stub.len();
@@ -584,12 +601,19 @@ impl AdvancedProtection {
             stub.extend_from_slice(&[0xFF, 0x10, 0x85, 0xC0, 0x0F, 0x85]);  // call [rax]; test eax,eax; jnz skip
             skip_parent_fixups.push(stub.len());
             stub.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-            // rcx = PBI.InheritedFromUniqueProcessId (pbi + 0x28 on x64)
+            // OpenProcess(dwDesiredAccess, bInheritHandle, dwProcessId):
+            // rcx = 0x1000 (QUERY_LIMITED_INFORMATION), edx = 0, r8d = PPID
+            // (PBI.InheritedFromUniqueProcessId at pbi + 0x28). The args were
+            // previously shifted one register (PPID as the access mask, pid=0
+            // in r8), so OpenProcess always failed and the fail-open skip
+            // silently disabled the whole parent check (verified by
+            // reachability int3 probes + a runtime PPID read).
             stub.extend_from_slice(&[
-                0x48, 0x8B, 0x4C, 0x24, 0x58,                               // mov rcx, [rsp+0x58]
-                0xBA, 0x00, 0x10, 0x00, 0x00,                               // mov edx, 0x1000 (QUERY_LIMITED_INFORMATION)
-                0x45, 0x31, 0xC0,                                           // xor r8d, r8d
-                0x48, 0x8D, 0x83,                                           // lea rax, [rbx + op_iat]
+                0xB9, 0x00, 0x10, 0x00, 0x00,                               // mov ecx, 0x1000
+                0x31, 0xD2,                                                 // xor edx, edx
+                0x44, 0x8B, 0x44, 0x24, 0x58,                               // mov r8d, [rsp+0x58]
+                0x90,                                                       // nop (keep the 16-byte layout:
+                0x48, 0x8D, 0x83,                                           // later hardcoded displacements
             ]);
             stub.extend_from_slice(&op_iat.to_le_bytes());
             stub.extend_from_slice(&[0xFF, 0x10, 0x48, 0x85, 0xC0, 0x0F, 0x84]); // call; test rax,rax; jz skip
@@ -880,6 +904,9 @@ impl AdvancedProtection {
 
             let offset_hflags = (debugger_detected_offset as i32) - (je_flags_offset as i32) - 4;
             stub[je_flags_offset..je_flags_offset + 4].copy_from_slice(&offset_hflags.to_le_bytes());
+            // Check 3c (ProcessDebugFlags) is a no-op kill (see its emission
+            // note): the branch must never fire, whatever the query returns.
+            stub[je_flags_offset..je_flags_offset + 4].copy_from_slice(&0i32.to_le_bytes());
         }
 
         let offset4 = (debugger_detected_offset as i32) - (ja2_offset as i32) - 4;
